@@ -995,6 +995,27 @@ void gguf_q6_k_dequantize(
     const torch::Tensor& high,
     const torch::Tensor& d);
 
+// Single-row (M = 1) GEMV on prepared weights: output [1, N] = input [1, K] W^T,
+// FP16/BF16 input and output of the same dtype. Each plane may also be split-K
+// slices [S, N, K/S/..].
+void gguf_q8_0_gemv(
+    torch::Tensor& output, const torch::Tensor& input, const torch::Tensor& weights, const torch::Tensor& scales);
+void gguf_q4_k_gemv(
+    torch::Tensor& output, const torch::Tensor& input, const torch::Tensor& low, const torch::Tensor& meta);
+void gguf_q5_k_gemv(
+    torch::Tensor& output,
+    const torch::Tensor& input,
+    const torch::Tensor& low,
+    const torch::Tensor& meta,
+    const torch::Tensor& high);
+void gguf_q6_k_gemv(
+    torch::Tensor& output,
+    const torch::Tensor& input,
+    const torch::Tensor& low,
+    const torch::Tensor& scales,
+    const torch::Tensor& high,
+    const torch::Tensor& d);
+
 // W8A16 grouped GEMM. Activations are BF16, weights are 8-bit (FP8 E4M3),
 // and weight_scales supports scalar ([E] / [E, 1] / [E, 2], epilogue-scaled over
 // unscaled FP32 accumulation for float32/bfloat16), per-channel ([E, N] / [E, N, 1]),
@@ -1003,6 +1024,24 @@ void gguf_q6_k_dequantize(
 void moe_grouped_mm_nt_xe20_w8a16(
     torch::Tensor& output,
     const torch::Tensor& activations,
+    const torch::Tensor& weights,
+    const torch::Tensor& weight_scales,
+    const std::optional<at::Tensor>& bias,
+    const torch::Tensor& total_rows_for_experts,
+    const int64_t n_experts);
+
+void moe_quantize_int8_rows(
+    const torch::Tensor& input,
+    torch::Tensor& output_q,
+    const std::optional<at::Tensor>& output_s,
+    const std::optional<at::Tensor>& static_scale,
+    const std::optional<at::Tensor>& rows_per_expert);
+
+// Native Xe2 INT8 W8A8 grouped GEMM using hardware XE_DPAS_TT<8, int32_t, int8_t>.
+void moe_grouped_mm_nt_xe20_int8_w8a8(
+    torch::Tensor& output,
+    const torch::Tensor& activations,
+    const torch::Tensor& act_scales,
     const torch::Tensor& weights,
     const torch::Tensor& weight_scales,
     const std::optional<at::Tensor>& bias,
