@@ -212,7 +212,7 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.impl("fast_topk", torch::kXPU, &fast_topk);
 
 #if SYCL_INTEL_TARGET == 20
-  m.def("host_allreduce(Tensor(a!) x, int own_base, int peer_base, int slot_bytes, int seq) -> ()");
+  m.def("host_allreduce(Tensor(a!) x, Tensor(a!) counter, int own_base, int peer_base, int slot_bytes) -> ()");
   m.impl("host_allreduce", torch::kXPU, &host_allreduce);
 #endif
 

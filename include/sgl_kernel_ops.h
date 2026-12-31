@@ -1382,7 +1382,7 @@ at::Tensor
 fast_topk(const at::Tensor& score, const at::Tensor& lengths, int64_t topk, std::optional<at::Tensor> row_starts_opt);
 
 // TP2 bf16 all-reduce through pinned host memory (src/sycl/HostAllReduceXe20.cpp)
-void host_allreduce(at::Tensor& x, int64_t own_base, int64_t peer_base, int64_t slot_bytes, int64_t seq);
+void host_allreduce(at::Tensor& x, at::Tensor& counter, int64_t own_base, int64_t peer_base, int64_t slot_bytes);
 
 at::Tensor qsa_sparse_attention(
     const at::Tensor& q,

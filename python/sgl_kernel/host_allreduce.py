@@ -22,7 +22,7 @@ _FLAG_BYTES = 128
 class HostAllReduce:
     """Construction is collective over ``group`` (two ranks); every later
     ``all_reduce`` must be called by both ranks in the same order with tensors of
-    the same size."""
+    the same size, eagerly or from captured graphs (replayed by both ranks alike)."""
 
     def __init__(self, group, tag: str, slot_bytes: int = DEFAULT_SLOT_BYTES):
         import ctypes
@@ -58,7 +58,10 @@ class HostAllReduce:
         self._ze.import_ptr(self._base, total)
         self.own = self._base + self.rank * rank_bytes
         self.peer = self._base + (1 - self.rank) * rank_bytes
-        self.seq = 0
+        self.seq = 0  # host count of calls, for messages; the kernels number calls on the device
+        # The calls' sequence counter (advanced by the kernels, so captured graphs replay
+        # with fresh numbers). Made here, before any graph capture.
+        self._counter = torch.zeros(1, dtype=torch.int32, device=torch.device("xpu", torch.xpu.current_device()))
         # Error words of the two flag lines (word 8, then the peer flag seen in word 9),
         # written by a get kernel whose wait for the peer ran out of polls.
         self._err = [
@@ -76,7 +79,7 @@ class HostAllReduce:
             if err[0] != 0:
                 raise RuntimeError(
                     "host all-reduce (rank %d): the wait of call seq=%d for the peer gave "
-                    "up (peer flag %d, local seq now %d); the ranks diverged or the peer "
+                    "up (peer flag %d, %d host calls so far); the ranks diverged or the peer "
                     "stalled" % (self.rank, err[0], err[1], self.seq)
                 )
 
@@ -88,9 +91,9 @@ class HostAllReduce:
         self._raise_on_timeout()
         self.seq += 1
         if x.is_contiguous() and n % 8 == 0 and x.data_ptr() % 16 == 0:
-            torch.ops.sgl_kernel.host_allreduce(x, self.own, self.peer, self.slot_bytes, self.seq)
+            torch.ops.sgl_kernel.host_allreduce(x, self._counter, self.own, self.peer, self.slot_bytes)
             return
         tmp = torch.zeros((n + 7) // 8 * 8, dtype=x.dtype, device=x.device)
         tmp[:n].copy_(x.reshape(-1))
-        torch.ops.sgl_kernel.host_allreduce(tmp, self.own, self.peer, self.slot_bytes, self.seq)
+        torch.ops.sgl_kernel.host_allreduce(tmp, self._counter, self.own, self.peer, self.slot_bytes)
         x.copy_(tmp[:n].view(x.shape))

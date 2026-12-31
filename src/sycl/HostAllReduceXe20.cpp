@@ -6,6 +6,10 @@
 // call). One call is a copy and two kernels on the current stream:
 //   put : uncached EU stores of x into this rank's slot (SGL_HOST_AR_DMA_PUT=1: a copy)
 //   flag: one uncached store of the call's sequence number
+// The sequence number lives in a device counter (one int32 per HostAllReduce) that the
+// flag kernel advances, so a captured graph replays with fresh numbers: put reads
+// counter + 1 for its slot, flag stores counter + 1 and advances the counter, get waits
+// for the counter's (new) value.
 //   get : spin on the peer's flag, then x = x + peer (fp32 add, one RNE rounding:
 //         a + b == b + a, so both ranks get identical bits)
 // Write-then-read phases instead of a fused duplex kernel: on client platforms
@@ -126,19 +130,20 @@ static bool dma_put() {
 
 // region of one rank: [slot 0][slot 1][flag 0 (64 B)][flag 1 (64 B)]; word 8 of a flag
 // line is the error word: the seq of a call whose wait gave up, word 9 the peer flag then.
-SGL_KERNEL_EXPORT void host_allreduce(at::Tensor& x, int64_t own_base, int64_t peer_base, int64_t slot_bytes, int64_t seq) {
+SGL_KERNEL_EXPORT void host_allreduce(
+    at::Tensor& x, at::Tensor& counter, int64_t own_base, int64_t peer_base, int64_t slot_bytes) {
   TORCH_CHECK(x.is_xpu() && x.scalar_type() == at::kBFloat16 && x.is_contiguous(), "host_allreduce: contiguous bf16 XPU");
+  TORCH_CHECK(
+      counter.is_xpu() && counter.scalar_type() == at::kInt && counter.numel() == 1 && counter.device() == x.device(),
+      "host_allreduce: counter must be one int32 on x's device");
   const int64_t nbytes = x.numel() * 2;
   TORCH_CHECK(nbytes % 16 == 0 && nbytes <= slot_bytes, "host_allreduce: size");
   TORCH_CHECK(reinterpret_cast<uintptr_t>(x.data_ptr()) % 16 == 0, "host_allreduce: alignment");
   if (nbytes == 0) return;
-  const uint32_t s = static_cast<uint32_t>(seq);
-  const int64_t slot = seq & 1;
-  v4u* od = reinterpret_cast<v4u*>(own_base + slot * slot_bytes);
-  const v4u* pd = reinterpret_cast<const v4u*>(peer_base + slot * slot_bytes);
-  uint32_t* of = reinterpret_cast<uint32_t*>(own_base + 2 * slot_bytes + slot * 64);
-  const uint32_t* pf = reinterpret_cast<const uint32_t*>(peer_base + 2 * slot_bytes + slot * 64);
-  uint32_t* err = of + 8;
+  uint32_t* ctr = reinterpret_cast<uint32_t*>(counter.data_ptr<int32_t>());
+  const uintptr_t own = static_cast<uintptr_t>(own_base);
+  const uintptr_t peer = static_cast<uintptr_t>(peer_base);
+  const uintptr_t sb = static_cast<uintptr_t>(slot_bytes);
   const uint32_t polls = max_polls();
   v4u* xv = reinterpret_cast<v4u*>(x.data_ptr());
   const size_t nv = nbytes / 16;
@@ -147,9 +152,12 @@ SGL_KERNEL_EXPORT void host_allreduce(at::Tensor& x, int64_t own_base, int64_t p
   // put: uncached stores into the host slot; each work-item reads its last store back
   // so its writes have landed before the kernel ends and the flag kernel starts.
   if (dma_put()) {
-    q.memcpy(od, xv, nbytes);
+    // the copy engine cannot read the device counter: this debug path stays eager-only
+    const uint32_t c = counter.item<int32_t>();
+    q.memcpy(reinterpret_cast<void*>(own + ((c + 1u) & 1u) * sb), xv, nbytes);
   } else {
     q.parallel_for<HostArPut>(sycl::nd_range<1>(kPutWGs * kWGS, kWGS), [=](sycl::nd_item<1> it) {
+      v4u* od = reinterpret_cast<v4u*>(own + ((*ctr + 1u) & 1u) * sb);
       const size_t st = it.get_global_range(0);
       size_t last = SIZE_MAX;
       for (size_t i = it.get_global_id(0); i < nv; i += st) {
@@ -163,8 +171,17 @@ SGL_KERNEL_EXPORT void host_allreduce(at::Tensor& x, int64_t own_base, int64_t p
       }
     });
   }
-  q.single_task<HostArFlag>([=] { store32_uc(of, s); });
+  q.single_task<HostArFlag>([=] {
+    const uint32_t s = *ctr + 1u;
+    store32_uc(reinterpret_cast<uint32_t*>(own + 2 * sb + (s & 1u) * 64), s);
+    *ctr = s;
+  });
   q.parallel_for<HostArGet>(sycl::nd_range<1>(kGetWGs * kWGS, kWGS), [=](sycl::nd_item<1> it) {
+    const uint32_t s = *ctr;
+    const uintptr_t slot = s & 1u;
+    const v4u* pd = reinterpret_cast<const v4u*>(peer + slot * sb);
+    const uint32_t* pf = reinterpret_cast<const uint32_t*>(peer + 2 * sb + slot * 64);
+    uint32_t* err = reinterpret_cast<uint32_t*>(own + 2 * sb + slot * 64) + 8;
     if (it.get_local_id(0) == 0) {
       uint32_t n = 0, f;
       while ((f = load32_uc(pf)) != s) {
