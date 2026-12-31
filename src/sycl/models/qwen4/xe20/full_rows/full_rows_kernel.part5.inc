@@ -1,62 +1,4 @@
 // SPDX-License-Identifier: Apache-2.0
-{
-  dpas_i8 b0, b1;
-  bh_fp8(swa[0], b0, b1);
-  acc = mma_h<MP>(lda<MP>(A_KS + ((2 * sks) * 16 + lane) * MP), b0, acc);
-  acc = mma_h<MP>(lda<MP>(A_KS + ((2 * sks + 1) * 16 + lane) * MP), b1, acc);
-}
-#pragma unroll
-for (int m = 0; m < MP; ++m)
-  PP[(sgid * MP + m) * 16 + lane] = acc[m];
-wg_bar(it);
-for (int idx = lid; idx < R * 64; idx += WGS) {
-  const int r = idx / 64, c = idx % 64, t4 = c / 16, n = c % 16;
-  float t = 0.f;
-#pragma unroll
-  for (int k = 0; k < 8; ++k)
-    t += PP[((t4 * 8 + k) * MP + r) * 16 + n];
-  S[S_NW + r * 64 + c] = t;
-}
-}
-if (lid < NWG * HC && lid / HC < R) {
-  const int r = lid / HC, s = lid % HC;
-  float t = 0.f;
-  for (int w = 0; w < NWG; ++w)
-    t += INJ2[(r * NWG + w) * HC + s];
-  S[S_SM + 160 + r * HC + s] = 2.0f * sigm(rbf(t) / (float)HC);
-}
-wg_bar(it);
-uint16_t mine = 0;
-if (lid < 64 * R) {
-  const int r = lid / 64, c = lid % 64;
-  const float wsum = S[S_SM + 144 + r];
-  float routed = 0.f;
-#pragma unroll
-  for (int k = 0; k < TOPK; ++k) {
-    const float wk = S[S_SM + 80 + r * 8 + k] / wsum;
-    const int e = SEL[r * 8 + k];
-    const float d = rbf((S[S_MID + 2048 + (r * TOPK + k) * 64 + c] * 256.0f) * P.s2[e]);
-    routed += wk * d;
-  }
-  routed = rbf(routed);
-  const float sh = rbf(((S[S_NW + r * 64 + c] * 256.0f) * S[S_SM + 64 + r]) * P.s_sdn[wg * 64 + c]);
-  const float gt = sigm(S[S_SM + 72 + r]);
-  mine = f2bf(routed + gt * sh);
-}
-const float tot = allreduce_rows(it, P, ctrl, 1, tag, mine, R, 102);
-if (lid < 64 * R) S[S_MID + 1024 + lid] = tot;
-wg_bar(it);
-for (int idx = lid; idx < R * 256; idx += WGS) {
-  const int r = idx / 256, s = (idx % 256) / 64, cl = idx % 64, c = wg * 64 + cl;
-  const float rres = bf2f(RES2[r * HCN + s * HS + c]);
-  const uint16_t o = f2bf(rres + S[S_MID + 1024 + r * 64 + cl] * S[S_SM + 160 + r * HC + s]);
-  P.out[(size_t)r * HCN + s * HS + c] = o;
-  P.state[(size_t)r * HCN + s * HS + c] = o;
-}
-}
-}
-
-}  // namespace dlfdm
 
 // ============================================================================
 // Host side: decoder_layer_full_decode() launches one layer instance (one kernel launch per call per
@@ -88,7 +30,7 @@ void decoder_layer_full_decode_launch(sycl::queue& q, const dlfdm::Ptrs& P) {
         syclex::work_group_size<dlfdm::WGS>,
         sycl::ext::intel::experimental::grf_size<DLFD_GRF>};
     h.parallel_for<decoder_layer_full_decode_mr_k<MP>>(
-        sycl::nd_range<1>(dlfdm::NWG * dlfdm::WGS, dlfdm::WGS), kprops, [=](sycl::nd_item<1> it) {
+        sycl::nd_range<1>(dlfdm::PG * dlfdm::WGS, dlfdm::WGS), kprops, [=](sycl::nd_item<1> it) {
           float* S = &slmf[0];
           int* SI = &slmi[0];
           dlfdm::layer_kernel<MP>(it, P, S, SI);

@@ -28,6 +28,7 @@
 #include "cutlass/kernel_hardware_info.h"
 #include "cutlass/platform/platform.h"
 #include "cutlass/tensor_ref.h"
+#include "ko_tuning.h"
 #include "scale_mode.h"
 #include "sycl/SYCLHelpers.h"
 #include "w8a16_dequant.hpp"
@@ -109,7 +110,13 @@ struct W8A16Mainloop<
       int scale_mode,
       int group_size,
       int n_block_shift,
-      bool scale_is_bf16) {
+      bool scale_is_bf16,
+      ATensor A_next,
+      BPackedTensor B_next,
+      int next_m,
+      int next_n,
+      bool next_valid,
+      bool skip_prologue_pf) {
     auto wg_m = get<0>(blk_coord);
     auto wg_n = get<1>(blk_coord);
     auto wg_tile = mma.tile_mnk();
@@ -152,13 +159,46 @@ struct W8A16Mainloop<
     constexpr SPIRVScope barrier_scope = ScopeWorkgroup;
     const int k_tile_count = ceil_div(shape<1>(A), BLK_K);
 
-    CUTE_UNROLL
-    for (int prefetch_k = 0; prefetch_k < Stages; ++prefetch_k) {
-      if (prefetch_k < k_tile_count) {
-        prefetch(prefetch_a, pAgA(_, _, _, prefetch_k));
-        prefetch(prefetch_b, pBgBp(_, _, _, prefetch_k));
+    if (!skip_prologue_pf) {
+      CUTE_UNROLL
+      for (int prefetch_k = 0; prefetch_k < Stages; ++prefetch_k) {
+        if (prefetch_k < k_tile_count) {
+          prefetch(prefetch_a, pAgA(_, _, _, prefetch_k));
+          prefetch(prefetch_b, pBgBp(_, _, _, prefetch_k));
+        }
       }
     }
+    // [impl node 4] cross-tile L1 prefetch of the next tile's first Stages k-blocks (same
+    // cooperative prefetch atoms/partition as the prologue, next tile's tensors/coords).
+    // K is the same for every tile of the launch, so k_tile_count is shared.
+    auto prefetch_next = [&]() {
+#ifndef KO_DBG_NOPF
+      if (next_valid) {
+        Tensor cAn = make_identity_tensor(A_next.shape());
+        Tensor cBn = make_identity_tensor(B_next.shape());
+        Tensor gAn = local_tile(cAn, select<0, 2>(wg_tile), make_coord(next_m, _));
+        Tensor gBn = local_tile(cBn, select<1, 2>(wg_tile), make_coord(next_n, _));
+        TiledCopyA tca_n{A_next};
+        TiledCopyBPacked tcb_n{B_next};
+#if KO_XTP_L3
+        auto pfa_n = ko_make_l3_prefetch(tca_n);
+        auto pfb_n = ko_make_l3_prefetch(tcb_n);
+#else
+        auto pfa_n = make_block_2d_prefetch(tca_n);
+        auto pfb_n = make_block_2d_prefetch(tcb_n);
+#endif
+        auto pAn = pfa_n.get_slice(thr_id).partition_S(gAn);
+        auto pBn = pfb_n.get_slice(thr_id).partition_S(gBn);
+        CUTE_UNROLL
+        for (int s = 0; s < KO_XTP_DEPTH; ++s) {
+          if (s < k_tile_count) {
+            if constexpr (KO_XTP_WHAT != 2) prefetch(pfa_n, pAn(_, _, _, s));
+            if constexpr (KO_XTP_WHAT != 1) prefetch(pfb_n, pBn(_, _, _, s));
+          }
+        }
+      }
+#endif
+    };
 
     const int sg_local_n_coord = cutlass::get_sub_group_id() % ATOM_N_V;
     const int sg_local_id = cutlass::get_sub_group_local_id();
@@ -166,20 +206,272 @@ struct W8A16Mainloop<
     const int n_sg_start = sg_local_n_coord * SG_N;
     const bool use_epilogue_scale = is_epilogue_scale_mode(scale_mode);
 
-    if (use_epilogue_scale) {
-      for (int k_tile = 0, k_tile_prefetch = Stages; k_tile < k_tile_count; ++k_tile, ++k_tile_prefetch) {
-        barrier_arrive(barrier_scope);
-        copy(tiled_copy_a, tAgA(_, _, _, k_tile), tArA_packed);
-        copy(tiled_copy_b, tBgBp(_, _, _, k_tile), tBrB_packed);
-        if (k_tile_prefetch < k_tile_count) {
-          prefetch(prefetch_a, pAgA(_, _, _, k_tile_prefetch));
-          prefetch(prefetch_b, pBgBp(_, _, _, k_tile_prefetch));
+    // [impl node 1] partial-M-tile sub-group row skip. TiledMMAHelper orders the
+    // permutation (atom, iters, sg) so SG m-index s owns the contiguous rows
+    // [s*SG_M, (s+1)*SG_M) of the WG tile; sg_id = sg_m * ATOM_N_V + sg_n.
+    // A sub-group whose whole row slice lies past this expert's row count has
+    // nothing to compute or store: it only keeps the WG's split barriers (same
+    // count, k_tile_count arrive/wait pairs) and the cooperative prefetches.
+    const int sg_local_m_coord = cutlass::get_sub_group_id() / ATOM_N_V;
+    const int rows_valid = static_cast<int>(shape<0>(A)) - static_cast<int>(wg_m) * BLK_M;
+    const bool sg_skip = (sg_local_m_coord * SG_M) >= rows_valid;
+
+    // [impl node 3] mainloop barrier rule. The epilogue-scale K loop (below) arrives at the
+    // top of block k when k % BAR == 0 and waits at the bottom of block k when
+    // (k + 1) % BAR == 0 or k is the last block; BAR = 0 means no mainloop barrier. Every
+    // other scale mode keeps node 1's arrive/wait per block (BAR = 1). The SG-skip path
+    // uses exactly the same rule so every thread runs the same arrive/wait sequence.
+    constexpr int BAR = KO_BAR_EVERY;
+    const int bar_every = use_epilogue_scale ? BAR : 1;
+
+    if (sg_skip) {
+      if (bar_every == 0) {
+        for (int k_tile = 0, k_tile_prefetch = Stages; k_tile < k_tile_count; ++k_tile, ++k_tile_prefetch) {
+          if (k_tile_prefetch < k_tile_count) {
+            prefetch(prefetch_a, pAgA(_, _, _, k_tile_prefetch));
+            prefetch(prefetch_b, pBgBp(_, _, _, k_tile_prefetch));
+          }
         }
-        reorder(tArA_packed, tSrA);
-        reorder(tBrB_packed, tSrB);
-        cute::gemm(mma, tSrA, tSrB, tCrC);
-        barrier_wait(barrier_scope);
+      } else {
+        for (int k_tile = 0, k_tile_prefetch = Stages; k_tile < k_tile_count; ++k_tile, ++k_tile_prefetch) {
+          if ((k_tile % bar_every) == 0) barrier_arrive(barrier_scope);
+          if (k_tile_prefetch < k_tile_count) {
+            prefetch(prefetch_a, pAgA(_, _, _, k_tile_prefetch));
+            prefetch(prefetch_b, pBgBp(_, _, _, k_tile_prefetch));
+          }
+          if (((k_tile + 1) % bar_every) == 0 || k_tile == k_tile_count - 1) barrier_wait(barrier_scope);
+        }
       }
+      if constexpr (KO_XTP > 0) prefetch_next();
+      return;
+    }
+
+    if (use_epilogue_scale) {
+      // [impl node 1] a partially valid SG (its slice straddles the expert's last row)
+      // issues DPAS only for its 8-row atoms that hold valid rows: one K-loop per
+      // valid-atom count, selected once per tile (uniform per SG, hoisted out of the
+      // K loop); the full-SG loop is the original one. Per-element accumulation
+      // order (k atoms in order) is unchanged, so results are bit-identical.
+      constexpr int M_ATOMS = decltype(size<1>(tCrC.shape()))::value;
+      constexpr int N_ATOMS_C = decltype(size<2>(tCrC.shape()))::value;
+      constexpr int K_ATOMS = decltype(size<2>(tSrA.shape()))::value;
+      constexpr int ATOM_M = SG_M / M_ATOMS;
+      const int sg_rows_valid = rows_valid - sg_local_m_coord * SG_M;
+      const int m_atoms_valid = cute::min(M_ATOMS, (sg_rows_valid + ATOM_M - 1) / ATOM_M);
+      // ---------------- [impl node 3] pipelined epilogue-scale K loop ----------------
+      // Dequant pieces: NPIECE contiguous pieces of the bf16 B fragment tSrB, whose WI layout
+      // is (frag, n-atom, k-atom) with n above frag and k above n (asserted below), so piece p
+      // of K_ATOMS pieces is k-atom p (all n), and piece p of K_ATOMS*N_ATOMS_C pieces is
+      // (n = p % N_ATOMS_C, k = p / N_ATOMS_C). DPAS for piece p only reads that piece, and
+      // pieces are visited in ascending k, so each accumulator keeps node 1's k order.
+      using BFragLayoutP = decltype(tSrB.layout());
+      constexpr int B_FRAG0 = size<0>(tSrB.shape());
+      constexpr int B_THR_N = size<1>(tSrB.shape());
+      static_assert(B_THR_N == N_ATOMS_C, "B n-atoms must match C n-atoms");
+      static_assert(size<2>(tSrB.shape()) == K_ATOMS, "B k-atoms must match A k-atoms");
+      static_assert(
+          (B_THR_N == 1 || stride<1>(BFragLayoutP{}) == B_FRAG0) && stride<2>(BFragLayoutP{}) == B_FRAG0 * B_THR_N,
+          "pipelined dequant needs the B fragment laid out (frag, n, k) innermost-first");
+      constexpr int NPIECE = (KO_DQ_PIPE == 0) ? 1 : (KO_DQ_PIPE == 1 ? K_ATOMS : K_ATOMS * N_ATOMS_C);
+
+      auto tSrA_v = make_tensor(tSrA.data(), tSrA.layout());
+      auto tSrB_v = make_tensor(tSrB.data(), tSrB.layout());
+      auto tCrC_v = make_tensor(tCrC.data(), tCrC.layout());
+
+      auto dequant_piece = [&](auto p_c, auto const& b_src) {
+        constexpr int P = decltype(p_c)::value;
+        if constexpr (NPIECE == 1) {
+          reorder(b_src, tSrB);
+        } else {
+          reorder_piece<P, NPIECE>(b_src, tSrB);
+        }
+      };
+      auto dpas_piece = [&](auto p_c, auto mv_c) {
+        constexpr int P = decltype(p_c)::value;
+        constexpr int MV = decltype(mv_c)::value;
+        if constexpr (NPIECE == 1 && MV >= M_ATOMS) {
+          cute::gemm(mma, tSrA, tSrB, tCrC);
+        } else {
+          constexpr int KK0 = (NPIECE == 1) ? 0 : (NPIECE == K_ATOMS ? P : P / N_ATOMS_C);
+          constexpr int KK1 = (NPIECE == 1) ? K_ATOMS : KK0 + 1;
+          constexpr int SN0 = (NPIECE == K_ATOMS * N_ATOMS_C && NPIECE != K_ATOMS) ? (P % N_ATOMS_C) : 0;
+          constexpr int SN1 = (NPIECE == K_ATOMS * N_ATOMS_C && NPIECE != K_ATOMS) ? SN0 + 1 : N_ATOMS_C;
+          CUTE_UNROLL
+          for (int kk = KK0; kk < KK1; ++kk) {
+            CUTE_UNROLL
+            for (int sm = 0; sm < MV; ++sm) {
+              CUTE_UNROLL
+              for (int sn = SN0; sn < SN1; ++sn) {
+                auto c_atom = tCrC_v(_, sm, sn);
+                cute::gemm(mma, c_atom, tSrA_v(_, sm, kk), tSrB_v(_, sn, kk), c_atom);
+              }
+            }
+          }
+        }
+      };
+      // One k-block of math on already-loaded packed fragments.
+      auto block_math = [&](auto mv_c, auto const& a_buf, auto const& b_buf) {
+        reorder(a_buf, tSrA);
+        dequant_piece(Int<0>{}, b_buf);
+        for_each(make_int_sequence<NPIECE>{}, [&](auto p_c) {
+          constexpr int P = decltype(p_c)::value;
+          dpas_piece(p_c, mv_c);
+          if constexpr (P + 1 < NPIECE) {
+            dequant_piece(Int<P + 1>{}, b_buf);
+          }
+        });
+      };
+      auto issue_prefetch = [&](int k_tile) {
+        // Branch-free: clamp to the last block (a repeated L1 prefetch is harmless).
+        const int kp = cute::min(k_tile + Stages, k_tile_count - 1);
+        prefetch(prefetch_a, pAgA(_, _, _, kp));
+        prefetch(prefetch_b, pBgBp(_, _, _, kp));
+      };
+      // Main-loop unroll: a multiple of BAR (barrier positions are compile-time) and of 2
+      // (the register-load-ahead buffers alternate statically).
+      constexpr int U = (BAR >= 2) ? BAR : 2;
+
+      // One TiledCopy (= one 2D-block payload) per copy site of the unrolled body. The copy
+      // asm takes only the payload *pointer* as input, so two copies through the same TiledCopy
+      // in one basic block look identical to the optimizer and get merged (seen in the vISA:
+      // the second unrolled block's A/B loads were dropped and it reused the first block's
+      // data). Site u (0..U-1) of the main body / tail uses pool entry u; the RLA prologue
+      // uses entry U.
+      TiledCopyA tca1{A}, tca2{A}, tca3{A}, tca4{A};
+      TiledCopyBPacked tcb1{Bp}, tcb2{Bp}, tcb3{Bp}, tcb4{Bp};
+      auto copy_a = [&](auto i_c) -> TiledCopyA& {
+        constexpr int i = decltype(i_c)::value;
+        if constexpr (i == 0) return tiled_copy_a;
+        else if constexpr (i == 1) return tca1;
+        else if constexpr (i == 2) return tca2;
+        else if constexpr (i == 3) return tca3;
+        else return tca4;
+      };
+      auto copy_b = [&](auto i_c) -> TiledCopyBPacked& {
+        constexpr int i = decltype(i_c)::value;
+        if constexpr (i == 0) return tiled_copy_b;
+        else if constexpr (i == 1) return tcb1;
+        else if constexpr (i == 2) return tcb2;
+        else if constexpr (i == 3) return tcb3;
+        else return tcb4;
+      };
+
+#if KO_RLA
+      // KO_RLA == 1: A and B loaded one block ahead; KO_RLA == 2: only the fp8 B fragment
+      // (16 GRF) is loaded ahead, A is loaded at the top of its own block (fits 256 GRF).
+      constexpr bool RLA_A = (KO_RLA == 1);
+      auto tArA_packed1 = thr_copy_a.partition_sg_fragment_D(gA(_, _, 0));
+      auto tBrB_packed1 = thr_copy_b.partition_sg_fragment_D(gBp(_, _, 0));
+      auto k_loop = [&](auto mv_c) {
+        // prologue: block 0 into buffer 0 (A only when A is loaded ahead too)
+        if constexpr (RLA_A) copy(copy_a(Int<U>{}), tAgA(_, _, _, 0), tArA_packed);
+        copy(copy_b(Int<U>{}), tBgBp(_, _, _, 0), tBrB_packed);
+        auto step = [&](auto u_c, int k_tile, auto& a_cur, auto& b_cur, auto& a_nxt, auto& b_nxt) {
+          constexpr int u = decltype(u_c)::value;
+          if constexpr (BAR > 0 && (u % (BAR > 0 ? BAR : 1)) == 0) barrier_arrive(barrier_scope);
+          if constexpr (RLA_A) {
+            copy(copy_a(u_c), tAgA(_, _, _, k_tile + 1), a_nxt);
+          } else {
+            copy(copy_a(u_c), tAgA(_, _, _, k_tile), tArA_packed);
+          }
+          copy(copy_b(u_c), tBgBp(_, _, _, k_tile + 1), b_nxt);
+          issue_prefetch(k_tile);
+          if constexpr (RLA_A) {
+            block_math(mv_c, a_cur, b_cur);
+          } else {
+            block_math(mv_c, tArA_packed, b_cur);
+          }
+          if constexpr (BAR > 0 && ((u + 1) % (BAR > 0 ? BAR : 1)) == 0) barrier_wait(barrier_scope);
+        };
+        int k_tile = 0;
+        for (; k_tile + U < k_tile_count; k_tile += U) {
+          for_each(make_int_sequence<U>{}, [&](auto u_c) {
+            constexpr int u = decltype(u_c)::value;
+            if constexpr ((u & 1) == 0) {
+              step(u_c, k_tile + u, tArA_packed, tBrB_packed, tArA_packed1, tBrB_packed1);
+            } else {
+              step(u_c, k_tile + u, tArA_packed1, tBrB_packed1, tArA_packed, tBrB_packed);
+            }
+          });
+        }
+        // tail: 1..U blocks, k_tile is a multiple of U (so of BAR); the last block is peeled
+        // (no next load). Runtime-uniform branches only here, outside the steady state.
+        for_each(make_int_sequence<U>{}, [&](auto j_c) {
+          constexpr int j = decltype(j_c)::value;
+          const int kt = k_tile + j;
+          if (kt < k_tile_count) {
+            auto& a_cur = (j & 1) ? tArA_packed1 : tArA_packed;
+            auto& b_cur = (j & 1) ? tBrB_packed1 : tBrB_packed;
+            auto& a_nxt = (j & 1) ? tArA_packed : tArA_packed1;
+            auto& b_nxt = (j & 1) ? tBrB_packed : tBrB_packed1;
+            if constexpr (BAR > 0 && (j % (BAR > 0 ? BAR : 1)) == 0) barrier_arrive(barrier_scope);
+            const bool has_next = (kt + 1 < k_tile_count);
+            if constexpr (!RLA_A) copy(copy_a(j_c), tAgA(_, _, _, kt), tArA_packed);
+            if (has_next) {
+              if constexpr (RLA_A) copy(copy_a(j_c), tAgA(_, _, _, kt + 1), a_nxt);
+              copy(copy_b(j_c), tBgBp(_, _, _, kt + 1), b_nxt);
+              issue_prefetch(kt);
+            }
+            if constexpr (RLA_A) {
+              block_math(mv_c, a_cur, b_cur);
+            } else {
+              block_math(mv_c, tArA_packed, b_cur);
+            }
+            if constexpr (BAR > 0) {
+              if (((kt + 1) % BAR) == 0 || !has_next) barrier_wait(barrier_scope);
+            }
+          }
+        });
+      };
+#else
+      auto k_loop = [&](auto mv_c) {
+        auto step = [&](auto u_c, int k_tile) {
+          constexpr int u = decltype(u_c)::value;
+          if constexpr (BAR > 0 && (u % (BAR > 0 ? BAR : 1)) == 0) barrier_arrive(barrier_scope);
+          copy(copy_a(u_c), tAgA(_, _, _, k_tile), tArA_packed);
+          copy(copy_b(u_c), tBgBp(_, _, _, k_tile), tBrB_packed);
+          issue_prefetch(k_tile);
+          block_math(mv_c, tArA_packed, tBrB_packed);
+          if constexpr (BAR > 0 && ((u + 1) % (BAR > 0 ? BAR : 1)) == 0) barrier_wait(barrier_scope);
+        };
+        int k_tile = 0;
+        if constexpr (KO_XTP == 1) {
+          // [impl node 4] steady state up to the last Stages blocks, then the next tile's
+          // first-blocks prefetch, then the remaining blocks (same body, same order).
+          const int k_split = k_tile_count - Stages;
+          for (; k_tile + U <= k_split; k_tile += U) {
+            for_each(make_int_sequence<U>{}, [&](auto u_c) { step(u_c, k_tile + decltype(u_c)::value); });
+          }
+          prefetch_next();
+        }
+        for (; k_tile + U <= k_tile_count; k_tile += U) {
+          for_each(make_int_sequence<U>{}, [&](auto u_c) { step(u_c, k_tile + decltype(u_c)::value); });
+        }
+        for_each(make_int_sequence<U>{}, [&](auto j_c) {
+          constexpr int j = decltype(j_c)::value;
+          const int kt = k_tile + j;
+          if (kt < k_tile_count) {
+            if constexpr (BAR > 0 && (j % (BAR > 0 ? BAR : 1)) == 0) barrier_arrive(barrier_scope);
+            copy(copy_a(j_c), tAgA(_, _, _, kt), tArA_packed);
+            copy(copy_b(j_c), tBgBp(_, _, _, kt), tBrB_packed);
+            issue_prefetch(kt);
+            block_math(mv_c, tArA_packed, tBrB_packed);
+            if constexpr (BAR > 0) {
+              if (((kt + 1) % BAR) == 0 || kt == k_tile_count - 1) barrier_wait(barrier_scope);
+            }
+          }
+        });
+      };
+#endif
+      if constexpr (M_ATOMS == 4) {
+        if (m_atoms_valid >= 4) k_loop(Int<4>{});
+        else if (m_atoms_valid == 3) k_loop(Int<3>{});
+        else if (m_atoms_valid == 2) k_loop(Int<2>{});
+        else k_loop(Int<1>{});
+      } else {
+        k_loop(Int<M_ATOMS>{});
+      }
+      if constexpr (KO_XTP == 2) prefetch_next();
 
       CUTLASS_PRAGMA_UNROLL
       for (int sn = 0; sn < SG_N / SUBGROUP_SIZE; ++sn) {
@@ -495,6 +787,9 @@ struct W8A16Mainloop<
       }
     }
 
+    if constexpr (KO_XTP > 0) {
+      if (!use_epilogue_scale) prefetch_next();
+    }
     if (Bias != nullptr) {
       add_bias<SG_M, SG_N, BLK_N>(Bias, tCrC, wg_n, thr_id, gemm_n);
     }

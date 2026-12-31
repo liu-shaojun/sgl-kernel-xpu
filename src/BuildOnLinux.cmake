@@ -250,9 +250,24 @@ foreach(sycl_src ${ATen_XPU_SYCL_XE20})
     set(_lib_srcs ${sycl_src})
   endif()
 
+  set(_xe20_offline_flags "${XE20_OFFLINE_COMPILER_FLAGS}")
+  if(_src_name STREQUAL "QSAMqaXe20")
+    # The QSA MQA DPAS prefill kernel requests 256 GRF itself (grf_size kernel property).
+    # IGC's auto large-GRF heuristic on top of that makes it spill (~9 GRF) and run ~9%
+    # slower; the other kernels of this library do not spill at 128 GRF either way.
+    string(REPLACE " -options -cl-intel-enable-auto-large-GRF-mode" "" _xe20_offline_flags "${_xe20_offline_flags}")
+  elseif(_src_name STREQUAL "Qwen4HcBoundaryEsimdXe20")
+    # The ESIMD HC boundary kernels are tuned and verified at the standard 128 GRF.
+    string(REPLACE " -options -cl-intel-enable-auto-large-GRF-mode" "" _xe20_offline_flags "${_xe20_offline_flags}")
+  elseif(_src_name STREQUAL "Qwen4GdnPrefillChainEsimdXe20")
+    # The fused GDN prefill chain is measured (and its work-group residency sized) at 256 GRF.
+    string(REPLACE " -options -cl-intel-enable-auto-large-GRF-mode" "" _xe20_offline_flags "${_xe20_offline_flags}")
+    set(_xe20_offline_flags "${_xe20_offline_flags} -options -doubleGRF")
+  endif()
+
   sycl_add_library(
     ${sycl_lib}
-    ${XE20_OFFLINE_COMPILER_FLAGS}
+    ${_xe20_offline_flags}
     ${COMMON_DEVICE_LINK_FLAGS}
     SHARED
     SYCL_SOURCES ${_lib_srcs})

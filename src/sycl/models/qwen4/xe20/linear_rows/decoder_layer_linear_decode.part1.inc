@@ -64,11 +64,20 @@
 
 #include "../fail_host.hpp"
 #include "mlkr_linear_api.h"
+#include "sgl_kernel/stage/xe20/host_mailbox.hpp"
 #include "sgl_kernel/stage/xe20/xmx.hpp"
 
 namespace mlkr {
 
-constexpr int NWG = 32;
+constexpr int NWG = 32;  // LOGICAL work units (every partition / partial array is sized by it)
+// PG = physical (resident) work-groups launched. WG g runs the logical units g, g + PG, ... one after
+// another inside every stage (virtual WGs: B60 has 20 Xe cores). Every per-unit partial keeps its own
+// slot and every cross-unit reduce keeps its fixed order, so results do not depend on PG.
+#ifndef MLKR_PG
+#define MLKR_PG 32
+#endif
+constexpr int PG = MLKR_PG;
+static_assert(PG >= 9 && PG <= NWG, "WG 0 routes and WGs 1..8 host the shared expert");
 constexpr int WGS = 512;
 constexpr int NSG = WGS / 16;  // 32
 constexpr int MAXR = 8;
@@ -138,7 +147,12 @@ constexpr int OFF_RW = OFF_RPART + NWG * MAXR * 256;  // [8][64] route weights p
 constexpr int OFF_ACTSH = OFF_RW + MAXR * 64;         // [8][256]
 constexpr int OFF_ACTA = OFF_ACTSH + MAXR * 256;      // [64 u][16 steps][64 dwords] fp16 DPAS-A
 constexpr int OFF_CQK = OFF_ACTA + 64 * 1024;         // [8 kh][8 r][256 ch][4] uint16 staged q/k conv taps
-constexpr int SCRATCH_FLOATS = OFF_CQK + 8 * MAXR * 256 * 2;
+constexpr int OFF_PROF = OFF_CQK + 8 * MAXR * 256 * 2;  // MLKR_PROF: [PG][64] uint64 sub-group clock stamps
+#ifdef MLKR_PROF
+constexpr int SCRATCH_FLOATS = OFF_PROF + PG * 64 * 2;
+#else
+constexpr int SCRATCH_FLOATS = OFF_PROF;
+#endif
 
 // ---- SLM (floats) ----
 constexpr int S_A = 0;             // 8192 dwords: DPAS A operand (8 rows x 2048 x 16 bit)
@@ -161,7 +175,9 @@ constexpr int M_DST = S_M + 1168;  // 512
 constexpr int M_UID = S_M + 1680;  // 64
 constexpr int S_P2 = S_M + 1792;   // 4096: second K-split partial slot (routed gate_up ping-pong)
 constexpr int M_WTAB = M_DST;      // [64 u][8 r] route weight per (union slot, row), F stage only
-constexpr int SLM_FLOATS = S_P2 + 4096;
+constexpr int M_SRC2 = S_P2 + 4096;  // 512: AR source of the WG's second unit
+constexpr int M_DST2 = M_SRC2 + 512; // 512
+constexpr int SLM_FLOATS = M_DST2 + 512;
 static_assert(SLM_FLOATS * 4 <= 80 * 1024, "keep SLM below 80 KB (one 512-WI WG per Xe core, 32 resident)");
 
 struct Params {
@@ -475,17 +491,33 @@ inline void bar(const Ctx& c) {
   sycl::group_barrier(c.it.get_group());
 #endif
 }
+// MLKR_PROF: WG lid 0 stamps slot k (0 start, 1 end, 2 code / 2 code + 1 = grid wait entry / exit)
+inline void prof_stamp(const Ctx& c, float* scr, int k) {
+#ifdef MLKR_PROF
+  if (c.lid == 0)
+    reinterpret_cast<uint64_t*>(scr + OFF_PROF)[(c.g % PG) * 64 + k] =
+        sycl::ext::oneapi::experimental::clock<sycl::ext::oneapi::experimental::clock_scope::sub_group>();
+#else
+  (void)c;
+  (void)scr;
+  (void)k;
+#endif
+}
 inline uint32_t grid_arrive(const Ctx& c) {
   sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::device);
   sycl::group_barrier(c.it.get_group());
   uint32_t target = 0;
   if (c.lid == 0) {
-    const uint32_t prev = dev_u32(*c.arr).fetch_add(1u, sycl::memory_order::acq_rel);
+    // weighted arrival: WG 0 adds 1 + (32 - PG), every other WG 1 -> the counter advances by exactly
+    // 32 per hand-off whatever PG is (wrap safe), and every prev of a phase lies in [32k, 32k + 32)
+    const uint32_t inc = c.g == 0 ? 1u + static_cast<uint32_t>(NWG - PG) : 1u;
+    const uint32_t prev = dev_u32(*c.arr).fetch_add(inc, sycl::memory_order::acq_rel);
     target = (prev | (NWG - 1)) + 1;
   }
   return target;
 }
-inline void grid_wait(const Ctx& c, uint32_t target, uint32_t code) {
+inline void grid_wait(const Ctx& c, uint32_t target, uint32_t code, float* scr = nullptr) {
+  if (scr) prof_stamp(c, scr, 2 * code);
   if (c.lid == 0) {
     uint32_t spins = 0;
     uint64_t t0 = 0;
@@ -496,6 +528,7 @@ inline void grid_wait(const Ctx& c, uint32_t target, uint32_t code) {
     // (one L1 invalidate a WG); the work-group barrier then orders the data for the others
     sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::device);
   }
+  if (scr) prof_stamp(c, scr, 2 * code + 1);
   sycl::group_barrier(c.it.get_group());
 }
 inline float sg_sum(const Ctx& c, float v) {
@@ -615,7 +648,11 @@ inline void allreduce_rows(
     tag = sycl::bit_cast<uint32_t>(slm[M_TAG + r]);
     idx = static_cast<size_t>(phase * MAXR + r) * 1024 + c.g * 32 + w;
     const uint32_t v = bfbits(src[r * 64 + 2 * w]) | (bfbits(src[r * 64 + 2 * w + 1]) << 16);
+#ifdef SGL_MONO_HOST_MAILBOX
+    sgl_kernel::stage::xe20::host_mbox::store64(&P.mb_peer[idx], mb_word(v, tag));
+#else
     sys_u64(P.mb_peer[idx]).store(mb_word(v, tag));
+#endif
   }
   if (pf != nullptr) {
     bar(c);
@@ -627,18 +664,74 @@ inline void allreduce_rows(
       }
     }
   }
+  prof_stamp(c, P.scr, 20 + 2 * phase);
   if (act) {
-    uint64_t wv = sys_u64(P.mb_own[idx]).load();
+#ifdef SGL_MONO_HOST_MAILBOX
+    auto mb_load = [&]() { return sgl_kernel::stage::xe20::host_mbox::load64(&P.mb_own[idx]); };
+#else
+    auto mb_load = [&]() { return sys_u64(P.mb_own[idx]).load(); };
+#endif
+    uint64_t wv = mb_load();
     uint32_t spins = 0;
     uint64_t t0 = 0;
     while (!mb_match(wv, tag)) {
       if ((++spins & 255u) == 0 && qwen4_mono::wait_gives_up(c.health, t0, code)) break;
-      wv = sys_u64(P.mb_own[idx]).load();
+      wv = mb_load();
     }
     const uint32_t pv = mb_val(wv);
     dst[r * 64 + 2 * w] = bf(src[r * 64 + 2 * w] + bflo(pv));
     dst[r * 64 + 2 * w + 1] = bf(src[r * 64 + 2 * w + 1] + bfhi(pv));
   }
+  prof_stamp(c, P.scr, 21 + 2 * phase);
+  bar(c);
+}
+
+// Both units of this WG in one AR round (NWG <= 2 PG): post all words, optional L2 prefetch, then poll. WI lid -> (unit half h = lid >> 8, row (lid >> 5) & 7, word lid & 31). Saves one host-mailbox round
+// trip per AR versus one AR per unit. Unit h's source/result: h ? M_SRC2/M_DST2 : M_SRC/M_DST.
+// pf(h, l): address of line l of unit h's prefetch list (pf_lines per unit), or nullptr.
+template <class PF>
+inline void allreduce_units(
+    const Ctx& c, const Params& P, int R, int phase, int nunits, int g0, uint32_t code, PF pf, int pf_lines) {
+  auto slm = c.slm;
+  const int h = c.lid >> 8, r = (c.lid >> 5) & 7, w = c.lid & 31;
+  const bool act = r < R && h < nunits;
+  const int src = h ? M_SRC2 : M_SRC, dst = h ? M_DST2 : M_DST;
+  uint32_t tag = 0;
+  size_t idx = 0;
+  if (act) {
+    tag = sycl::bit_cast<uint32_t>(slm[M_TAG + r]);
+    idx = static_cast<size_t>(phase * MAXR + r) * 1024 + (g0 + PG * h) * 32 + w;
+    const uint32_t v = bfbits(slm[src + r * 64 + 2 * w]) | (bfbits(slm[src + r * 64 + 2 * w + 1]) << 16);
+#ifdef SGL_MONO_HOST_MAILBOX
+    sgl_kernel::stage::xe20::host_mbox::store64(&P.mb_peer[idx], mb_word(v, tag));
+#else
+    sys_u64(P.mb_peer[idx]).store(mb_word(v, tag));
+#endif
+  }
+  if (pf_lines > 0) {
+    for (int hh = 0; hh < nunits; ++hh)
+      for (int l = c.lid; l < pf_lines; l += WGS)
+        l2pf(pf(hh, l));
+  }
+  prof_stamp(c, P.scr, 20 + 2 * phase);
+  if (act) {
+#ifdef SGL_MONO_HOST_MAILBOX
+    auto mb_load = [&]() { return sgl_kernel::stage::xe20::host_mbox::load64(&P.mb_own[idx]); };
+#else
+    auto mb_load = [&]() { return sys_u64(P.mb_own[idx]).load(); };
+#endif
+    uint64_t wv = mb_load();
+    uint32_t spins = 0;
+    uint64_t t0 = 0;
+    while (!mb_match(wv, tag)) {
+      if ((++spins & 255u) == 0 && qwen4_mono::wait_gives_up(c.health, t0, code)) break;
+      wv = mb_load();
+    }
+    const uint32_t pv = mb_val(wv);
+    slm[dst + r * 64 + 2 * w] = bf(slm[src + r * 64 + 2 * w] + bflo(pv));
+    slm[dst + r * 64 + 2 * w + 1] = bf(slm[src + r * 64 + 2 * w + 1] + bfhi(pv));
+  }
+  prof_stamp(c, P.scr, 21 + 2 * phase);
   bar(c);
 }
 

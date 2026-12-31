@@ -230,19 +230,42 @@ def is_available() -> bool:
     )
 
 
-def is_supported(device: torch.device) -> bool:
-    """Whether the kernels run on ``device``: an Xe2 (Battlemage) GPU with the 32
-    Xe cores a launch keeps resident, one work-group each."""
-    from sgl_kernel.utils import is_xe2_arch
+# work-groups the one-row kernels keep resident (one per Xe core)
+ONE_ROW_RESIDENT_WGS = 32
 
-    if not is_available() or device.type != "xpu" or not is_xe2_arch():
-        return False
+
+def resident_wgs() -> int:
+    """Work-groups the multi-row kernels keep resident: the build's MONO_PG (they run
+    their 32 logical units as virtual work-groups), 32 on a build without it."""
+    ops = torch.ops.sgl_kernel
+    if load() and hasattr(ops, "qwen4_linear_rows_resident_wgs"):
+        return int(ops.qwen4_linear_rows_resident_wgs())
+    return 32
+
+
+def xe_cores(device: torch.device) -> int:
     index = device.index if device.index is not None else torch.xpu.current_device()
     props = torch.xpu.get_device_properties(index)
     cores = getattr(props, "gpu_subslice_count", None)
     if cores is None:
         cores = getattr(props, "gpu_eu_count", 0) // 8
-    return cores >= 32
+    return int(cores)
+
+
+def is_supported(device: torch.device) -> bool:
+    """Whether the kernels run on ``device``: an Xe2 (Battlemage) GPU with at least the
+    Xe cores the multi-row kernels keep resident, one work-group each (the multi-row
+    kernels then serve every step of 1..8 rows)."""
+    from sgl_kernel.utils import is_xe2_arch
+
+    if not is_available() or device.type != "xpu" or not is_xe2_arch():
+        return False
+    return xe_cores(device) >= resident_wgs()
+
+
+def one_row_supported(device: torch.device) -> bool:
+    """Whether the one-row kernels (32 resident work-groups) run on ``device``."""
+    return is_supported(device) and xe_cores(device) >= ONE_ROW_RESIDENT_WGS
 
 
 def full_sizes() -> dict:
@@ -424,6 +447,124 @@ class MailboxPool:
         ops.qwen4_full_ipc_close(self.peer)
         ops.qwen4_full_ipc_free(self.own, self._own_handle)
         os.close(self._peer_fd)
+
+
+HOST_MAILBOX_ENV = "SGLANG_XPU_MONO_HOST_MAILBOX"
+
+
+def host_mailbox_enabled() -> bool:
+    """Whether the mailboxes live in host memory (GPUs without peer access). The
+    kernels must be built with USE_MONO_HOST_MAILBOX=ON to match."""
+    return os.environ.get(HOST_MAILBOX_ENV, "0").lower() in ("1", "true", "yes", "on")
+
+
+class _ZeImport:
+    """zexDriverImportExternalPointer / zexDriverReleaseImportedPointer through the
+    Level Zero loader of this process (the same driver handles SYCL uses)."""
+
+    def __init__(self):
+        import ctypes
+
+        self._c = ctypes
+        ze = ctypes.CDLL("libze_loader.so.1")
+        if ze.zeInit(0) != 0:
+            raise RuntimeError("qwen4 monokernel: zeInit failed")
+        n = ctypes.c_uint32(0)
+        ze.zeDriverGet(ctypes.byref(n), None)
+        drivers = (ctypes.c_void_p * n.value)()
+        ze.zeDriverGet(ctypes.byref(n), drivers)
+        if n.value < 1:
+            raise RuntimeError("qwen4 monokernel: no Level Zero driver")
+        self._driver = ctypes.c_void_p(drivers[0])
+        fn_t = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t)
+        rel_t = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+        get = ze.zeDriverGetExtensionFunctionAddress
+        get.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p)]
+        addr = ctypes.c_void_p()
+        if get(self._driver, b"zexDriverImportExternalPointer", ctypes.byref(addr)) != 0 or not addr.value:
+            raise RuntimeError("qwen4 monokernel: zexDriverImportExternalPointer is unavailable")
+        self._import = fn_t(addr.value)
+        addr2 = ctypes.c_void_p()
+        get(self._driver, b"zexDriverReleaseImportedPointer", ctypes.byref(addr2))
+        self._release = rel_t(addr2.value) if addr2.value else None
+
+    def import_ptr(self, ptr: int, size: int) -> None:
+        rc = self._import(self._driver, ptr, size)
+        if rc != 0:
+            raise RuntimeError(f"qwen4 monokernel: importing the host mailbox failed ({rc:#x})")
+
+    def release(self, ptr: int) -> None:
+        if self._release is not None:
+            self._release(self._driver, ptr)
+
+
+class HostMailboxPool:
+    """MailboxPool for two GPUs without peer access: one shared host-memory region
+    (a /dev/shm file both ranks map) holds both ranks' mailboxes, imported into this
+    process's Level Zero driver; rank r's own mailboxes are its half, the peer's the
+    other half. The kernels send and poll with cache-bypassing accesses
+    (stage/xe20/host_mailbox.hpp). Construction and ``close`` are collective."""
+
+    def __init__(
+        self, count: int, stride: int, rank: int, cpu_group, device: torch.device
+    ):
+        import ctypes
+        import mmap
+
+        self.count = count
+        self.stride = stride
+        self.rank = rank
+        self.cpu_group = cpu_group
+        self.index = (
+            device.index if device.index is not None else torch.xpu.current_device()
+        )
+        total = count * stride
+        size = 2 * total
+        names = [None, None]
+        name = "/dev/shm/sgl-qwen4-mbox-%s" % uuid.uuid4().hex if rank == 0 else None
+        if rank == 0:
+            fd = os.open(name, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+            os.ftruncate(fd, size)
+            os.close(fd)
+        dist.all_gather_object(names, name, group=cpu_group)
+        path = names[0]
+        fd = os.open(path, os.O_RDWR)
+        try:
+            self._map = mmap.mmap(fd, size, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+        finally:
+            os.close(fd)
+        dist.barrier(group=cpu_group)
+        if rank == 0:
+            os.unlink(path)  # both ranks hold the mapping; the name is no longer needed
+        self._base = ctypes.addressof(ctypes.c_char.from_buffer(self._map))
+        self._size = size
+        self._ze = _ZeImport()
+        self._ze.import_ptr(self._base, size)
+        self.own = self._base + rank * total
+        self.peer = self._base + (1 - rank) * total
+        dist.barrier(group=cpu_group)
+
+    def mailbox(self, i: int):
+        """(own, peer) addresses of mailbox ``i`` in the shared host region."""
+        if not 0 <= i < self.count:
+            raise IndexError(f"mailbox {i} of {self.count}")
+        return self.own + i * self.stride, self.peer + i * self.stride
+
+    def close(self) -> None:
+        """Releases the region once neither rank's kernels can still write to it."""
+        torch.xpu.synchronize(self.index)
+        try:
+            dist.monitored_barrier(
+                group=self.cpu_group,
+                timeout=datetime.timedelta(seconds=PEER_TIMEOUT_S),
+            )
+        except RuntimeError as e:
+            logger.warning(
+                "qwen4 monokernel: host mailboxes not released, the peer rank is gone (%s)",
+                e,
+            )
+            return
+        self._ze.release(self._base)
 
 
 def mailbox_stride() -> int:

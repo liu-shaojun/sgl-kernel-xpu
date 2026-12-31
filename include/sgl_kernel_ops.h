@@ -169,6 +169,19 @@ void qwen4_hc_combine_norm(
     const torch::Tensor& weight,
     double eps,
     int64_t hc_count);
+void qwen4_hc_boundary(
+    torch::Tensor& combined,
+    torch::Tensor& mixed,
+    torch::Tensor& next_inject_logits,
+    const torch::Tensor& residual,
+    const torch::Tensor& block_output,
+    const torch::Tensor& inject_logits,
+    const torch::Tensor& norm_weight,
+    const torch::Tensor& down_w,
+    const torch::Tensor& up_w,
+    const std::optional<torch::Tensor>& inject_w,
+    double eps,
+    int64_t hc_count);
 void qwen4_ngram_hash(
     torch::Tensor& output,
     torch::Tensor& contexts,
@@ -1368,6 +1381,9 @@ void top_p_sampling_from_probs(
 at::Tensor
 fast_topk(const at::Tensor& score, const at::Tensor& lengths, int64_t topk, std::optional<at::Tensor> row_starts_opt);
 
+// TP2 bf16 all-reduce through pinned host memory (src/sycl/HostAllReduceXe20.cpp)
+void host_allreduce(at::Tensor& x, int64_t own_base, int64_t peer_base, int64_t slot_bytes, int64_t seq);
+
 at::Tensor qsa_sparse_attention(
     const at::Tensor& q,
     const at::Tensor& k_cache,
@@ -1822,6 +1838,24 @@ void gated_delta_rule_verify(
     const int64_t cache_steps,
     const std::optional<torch::Tensor>& token_indx,
     const std::optional<torch::Tensor>& retrieve_parent_token);
+
+// Fused Qwen4 GDN prefill chain of one layer on one TP=2 rank (Xe2; src/sycl/Qwen4GdnPrefillChainEsimdXe20.cpp):
+// qkvz/ba split + causal conv1d/SiLU + L2 norm/gates + chunked gated delta rule + gated RMSNorm in one op.
+// Returns y [M, 2048] bf16; conv_state / ssm_state are updated in place at cache_indices. One sequence per
+// call, 1 <= M <= 4096.
+at::Tensor qwen4_gdn_prefill_chain(
+    const at::Tensor& qkvz,
+    const at::Tensor& ba,
+    const at::Tensor& conv_weight,
+    const at::Tensor& A_log,
+    const at::Tensor& dt_bias,
+    const at::Tensor& norm_weight,
+    at::Tensor& conv_state,
+    at::Tensor& ssm_state,
+    const at::Tensor& query_start_loc,
+    const at::Tensor& cache_indices,
+    const at::Tensor& has_initial_state,
+    double eps);
 
 /*
  * Mamba causal conv1d (XPU)

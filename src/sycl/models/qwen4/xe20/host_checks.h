@@ -40,17 +40,17 @@ inline int xe_cores(int device) {
   return v - 1;
 }
 
-inline void require_resident(int device, const char* who) {
+inline void require_resident(int device, const char* who, int need = kResidentWorkGroups) {
   const int cores = xe_cores(device);
   TORCH_CHECK(
-      cores >= kResidentWorkGroups,
+      cores >= need,
       who,
       ": xpu:",
       device,
       " has ",
       cores,
       " Xe cores; the kernel keeps ",
-      kResidentWorkGroups,
+      need,
       " work-groups resident (one per Xe core) and needs at least that many");
 }
 

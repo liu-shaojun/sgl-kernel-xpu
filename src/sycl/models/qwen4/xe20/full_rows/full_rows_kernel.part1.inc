@@ -58,6 +58,7 @@
 
 #include "../fail_host.hpp"
 #include "layer_config.h"
+#include "sgl_kernel/stage/xe20/host_mailbox.hpp"
 #include "sgl_kernel/stage/xe20/xmx.hpp"
 
 #ifndef DLFD_GRF
@@ -70,9 +71,26 @@
 #define CAND_CAP 4096
 #endif
 
+#ifndef MLKR_EXP
+#define MLKR_EXP 0  // experiment selector (build env MONO_EXP); 0 = production
+#endif
+#define FR_NEW (MLKR_EXP != 99)  // the two-unit / whole-line stage variants (99: all off, for bisection)
+
 namespace dlfdm {
 
-constexpr int NWG = 32;
+constexpr int NWG = 32;  // LOGICAL work units: every partition, partial array and fixed-order sum is sized by it
+// PG = physical (resident) work-groups launched; WG w runs the logical units w, w + PG, ... (virtual WGs, B60 has
+// 20 Xe cores). Results do not depend on PG (each unit keeps its own partial slot; sums keep their order).
+#ifndef MLKR_PG
+#define MLKR_PG 32
+#endif
+constexpr int PG = MLKR_PG;
+constexpr int VPW = NWG / PG;  // units per WG
+static_assert(NWG % PG == 0 && PG >= 8, "F pairs VPW consecutive units of one row");
+// weighted arrival: WG 0 adds 1 + (NWG - PG), the others 1, so every counter advances by NWG per phase
+static inline uint32_t arrive_inc(sycl::nd_item<1>& it) {
+  return it.get_group(0) == 0 ? 1u + (uint32_t)(NWG - PG) : 1u;
+}
 constexpr int WGS = 512;
 constexpr int SGS = 16;
 constexpr int NSG = WGS / SGS;
@@ -102,7 +120,7 @@ constexpr size_t al256(size_t x) {
 }
 constexpr size_t OFF_CTRL = 0;
 constexpr size_t OFF_G1 = 4096;
-constexpr size_t OFF_INJ1 = al256(OFF_G1 + 2 * MR * 256 * 4);  // G1: HC-down K-half partials [2][MR][256] f32
+constexpr size_t OFF_INJ1 = al256(OFF_G1 + PG * MR * 256 * 4);  // G1: HC-down partials [PG][MR][256] f32
 constexpr size_t OFF_MIX1 = al256(OFF_INJ1 + MR * NWG * HC * 4);
 constexpr size_t OFF_PC = al256(OFF_MIX1 + MR * HS * 2);  // C K-split partials [3][MR][640 + 4608] f32
 constexpr size_t OFF_XSC = al256(OFF_PC + (size_t)3 * MR * (IDX_N + QKV_N) * 4);
@@ -112,7 +130,7 @@ constexpr size_t OFF_PART = al256(OFF_IQ + MR * 512 * 2);
 constexpr size_t OFF_ATT = al256(OFF_PART + (size_t)MR * MAXGW * NH * PART_STRIDE * 4);
 constexpr size_t OFF_RES2 = al256(OFF_ATT + MR * HS * 2);
 constexpr size_t OFF_G2 = al256(OFF_RES2 + MR * HCN * 2);
-constexpr size_t OFF_INJ2 = al256(OFF_G2 + 2 * MR * 256 * 4);
+constexpr size_t OFF_INJ2 = al256(OFF_G2 + PG * MR * 256 * 4);
 constexpr size_t OFF_MIX2 = al256(OFF_INJ2 + MR * NWG * HC * 4);
 constexpr size_t OFF_RP = al256(OFF_MIX2 + MR * HS * 2);
 constexpr size_t OFF_SGP = al256(OFF_RP + (size_t)MR * NWG * NE * 4);
@@ -290,12 +308,27 @@ using loc_atomic_i32 = sycl::atomic_ref<
 using v8u16 = sycl::vec<uint16_t, 8>;
 using v4u32 = sycl::vec<uint32_t, 4>;
 
+// MLKR_PROF: sub-group clock stamps in the control block, bytes [512, 512 + 16*28*8): uint64 [pwg][28]
+// slot 0 = kernel start, 1 = end, 2 code = hand-off `code` wait start, 2 code + 1 = its end
+constexpr int PROF_SLOTS = 28;
+static inline void fprof(sycl::nd_item<1>& it, uint32_t* ctrl, int k) {
+#ifdef MLKR_PROF
+  if (it.get_local_linear_id() == 0 && it.get_group(0) < 16 && k < PROF_SLOTS)
+    reinterpret_cast<uint64_t*>(reinterpret_cast<uint8_t*>(ctrl) + 512)[it.get_group(0) * PROF_SLOTS + k] =
+        sycl::ext::oneapi::experimental::clock<sycl::ext::oneapi::experimental::clock_scope::sub_group>();
+#else
+  (void)it;
+  (void)ctrl;
+  (void)k;
+#endif
+}
 static inline void grid_sync(sycl::nd_item<1>& it, uint32_t* ctrl, uint32_t code) {
+  fprof(it, ctrl, 2 * code);
   sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::device);
   sycl::group_barrier(it.get_group());
   if (it.get_local_linear_id() == 0) {
     dev_atomic_u32 c(ctrl[CTL_BAR]);
-    uint32_t prev = c.fetch_add(1u, sycl::memory_order::acq_rel);
+    uint32_t prev = c.fetch_add(arrive_inc(it), sycl::memory_order::acq_rel);
     uint32_t target = (prev | (uint32_t)(NWG - 1)) + 1u;
     uint32_t spins = 0;
     uint64_t t0 = 0;
@@ -305,6 +338,7 @@ static inline void grid_sync(sycl::nd_item<1>& it, uint32_t* ctrl, uint32_t code
   }
   sycl::group_barrier(it.get_group());
   sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::device);
+  fprof(it, ctrl, 2 * code + 1);
 }
 
 static inline void wg_bar(sycl::nd_item<1>& it);
@@ -319,12 +353,13 @@ static inline uint32_t grid_arrive(sycl::nd_item<1>& it, uint32_t* ctrl) {
   uint32_t target = 0;
   if (it.get_local_linear_id() == 0) {
     dev_atomic_u32 c(ctrl[CTL_BAR]);
-    const uint32_t prev = c.fetch_add(1u, sycl::memory_order::acq_rel);
+    const uint32_t prev = c.fetch_add(arrive_inc(it), sycl::memory_order::acq_rel);
     target = (prev | (uint32_t)(NWG - 1)) + 1u;
   }
   return target;
 }
 static inline void grid_wait(sycl::nd_item<1>& it, uint32_t* ctrl, uint32_t target, uint32_t code) {
+  fprof(it, ctrl, 2 * code);
   if (it.get_local_linear_id() == 0) {
     dev_atomic_u32 c(ctrl[CTL_BAR]);
     uint32_t spins = 0;
@@ -335,6 +370,7 @@ static inline void grid_wait(sycl::nd_item<1>& it, uint32_t* ctrl, uint32_t targ
     sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::device);
   }
   sycl::group_barrier(it.get_group());
+  fprof(it, ctrl, 2 * code + 1);
 }
 static inline void wg_bar(sycl::nd_item<1>& it) {
 #if defined(__SYCL_DEVICE_ONLY__)

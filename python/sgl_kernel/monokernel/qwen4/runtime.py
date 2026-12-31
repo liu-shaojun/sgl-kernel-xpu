@@ -27,9 +27,10 @@ the fp32 table is the framework's own where it keeps one, else the bf16 table wi
 
 A step whose context is above the kernels' max context (``max_context``: the
 spec's MAX_CONTEXT, lowered, never raised, by the env SGLANG_XPU_MONO_MAX_CONTEXT)
-or whose rows are not in the spec's WIDTHS is not served: ``can_run_graph`` answers
-False for it, the binding runs the model's own forward for it, eagerly, even where a
-decode graph would have been replayed. The server's context length does not matter to
+is not served: ``can_run_graph`` answers False for it, the binding runs the model's own
+forward for it, eagerly, even where a decode graph would have been replayed. A step of
+more rows than the spec's WIDTHS is not served either, but its decode graph was
+captured with the model's own forward, so ``can_run_graph`` lets it replay. The server's context length does not matter to
 enabling the kernels."""
 
 import logging
@@ -196,38 +197,43 @@ class RowDispatch:
     attention metadata (full) or the state index (linear), the output buffer."""
 
     def __init__(self, one, many):
-        self.one = one
+        self.one = one  # None on a device without the one-row kernels' 32 Xe cores
         self.many = many
 
     def pick(self, rows: int):
-        if rows == 1:
+        if rows == 1 and self.one is not None:
             return self.one
-        _require(rows in MULTI_ROWS, f"no kernel for {rows} rows")
+        _require(rows == 1 or rows in MULTI_ROWS, f"no kernel for {rows} rows")
         return self.many
 
     def __call__(self, hidden, positions, extra, out) -> None:
         self.pick(hidden.shape[0])(hidden, positions, extra, out)
 
     def set_rope_tables(self, narrow: torch.Tensor, wide: torch.Tensor) -> None:
-        self.one.weights[ROPE_TABLE_INPUT] = narrow
+        if self.one is not None:
+            self.one.weights[ROPE_TABLE_INPUT] = narrow
         self.many.weights[ROPE_TABLE_INPUT] = wide
 
     def bind_caches(self, caches: List[torch.Tensor]) -> None:
-        self.one.bind_caches(caches)
+        if self.one is not None:
+            self.one.bind_caches(caches)
         self.many.bind_caches(caches)
 
     def bind_states(self, conv: torch.Tensor, ssm: torch.Tensor) -> None:
-        self.one.bind_states(conv, ssm)
+        if self.one is not None:
+            self.one.bind_states(conv, ssm)
         self.many.bind_states(conv, ssm)
 
     def link_fail_host(
         self, host: torch.Tensor, one_slot: int, many_slot: int, deadline: float
     ) -> None:
-        self.one.link_fail_host(host, one_slot, deadline)
+        if self.one is not None:
+            self.one.link_fail_host(host, one_slot, deadline)
         self.many.link_fail_host(host, many_slot, deadline)
 
     def close(self) -> None:
-        self.one.close()
+        if self.one is not None:
+            self.one.close()
         self.many.close()
 
 
@@ -275,7 +281,11 @@ class MonoQwen4:
         self.deadline = deadline_s(getattr(context, "deadline_s", None))
         group = get_parallel().tp_group
         self.rank = group.rank_in_group
-        dev = next(model.parameters()).device
+        self.cpu_group = group.cpu_group
+        # the first device parameter: host-offloaded tables stay on the CPU
+        dev = next((p.device for p in model.parameters() if p.device.type != "cpu"), None)
+        if dev is None:
+            raise ValueError("XPU monokernel: the model has no device parameters")
         self.device = dev
         self.mailboxes = None
         self.watch: Optional[FailWatch] = None
@@ -286,22 +296,26 @@ class MonoQwen4:
             # one mailbox per kernel instance, in one pool: the one-row kernel of layer i
             # takes mailbox i, its multi-row kernel mailbox n + i
             n = len(self.layers)
-            self.mailboxes = ops.MailboxPool(
+            pool = ops.HostMailboxPool if ops.host_mailbox_enabled() else ops.MailboxPool
+            self.mailboxes = pool(
                 2 * n, ops.mailbox_stride(), self.rank, group.cpu_group, dev
             )
+            one_row = ops.one_row_supported(dev)
             for i, (layer, kind) in enumerate(zip(self.layers, self.kinds)):
                 if kind == "full":
                     weights = ops.layer_weights(layer, ops.FULL_INPUT_NAMES, dev)
                     # the tables the kernels read, converted here, outside any graph capture
                     narrow = rope_table(layer)
-                    one = ops.FullLayer(
-                        list(weights),
-                        dev,
-                        self.rank,
-                        self.mailboxes.mailbox(i),
-                        SLOT_WIDTH,
-                        PAGE_TABLE_WIDTH,
-                    )
+                    one = None
+                    if one_row:
+                        one = ops.FullLayer(
+                            list(weights),
+                            dev,
+                            self.rank,
+                            self.mailboxes.mailbox(i),
+                            SLOT_WIDTH,
+                            PAGE_TABLE_WIDTH,
+                        )
                     many = ops.FullRowsLayer(
                         list(weights),
                         dev,
@@ -318,7 +332,11 @@ class MonoQwen4:
                         layer, ops.LINEAR_INPUT_NAMES, dev, ops.LINEAR_VIEW_WEIGHTS
                     )
                     self.kernels[i] = RowDispatch(
-                        ops.LinearLayer(list(weights), dev, self.mailboxes.mailbox(i)),
+                        (
+                            ops.LinearLayer(list(weights), dev, self.mailboxes.mailbox(i))
+                            if one_row
+                            else None
+                        ),
                         LinearDecoderLayerTP2(
                             list(weights), dev, self.mailboxes.mailbox(n + i)
                         ),
@@ -374,13 +392,19 @@ class MonoQwen4:
     def can_run_graph(self, forward_batch: Any) -> bool:
         """Whether the kernels serve this step. False runs the model's own forward for
         the whole step, eagerly: a step that is not a decode step (a prefill or extend, a
-        speculative step), whose rows are not in WIDTHS, or whose context is above
-        ``max_context``. The context is read from the host copy of the sequence lengths;
+        speculative step), or a step of WIDTHS rows whose context is above
+        ``max_context``. A step of more rows than WIDTHS answers True: its graph runs
+        the model's own forward. The context is read from the host copy of the sequence lengths;
         only a graph capture (not a real request) may come without it, any other step
         without it is refused."""
         if not forward_batch.forward_mode.is_decode():
             return False
         rows = int(forward_batch.batch_size)
+        if rows > max(WIDTHS):
+            # Above the kernels' widths the step pads to a graph captured with the
+            # model's own forward (the installed forward routes every unserved shape
+            # there), so replaying it is safe: refusing would run these steps eagerly.
+            return True
         if rows not in WIDTHS:
             return False
         lengths = forward_batch.seq_lens_cpu
@@ -536,6 +560,17 @@ class MonoQwen4:
             out_loc,
         ]
 
+    def _align_ranks(self) -> None:
+        """Before an eager launch: drain this card, then meet the peer rank. A layer
+        kernel spins until the peer's matching kernel runs, and an eager step's host
+        work stalls unevenly between the ranks (first launches, allocations, the
+        garbage collector: seconds in the first step). A kernel spinning that long
+        cannot be preempted within the driver's preempt timeout (640 ms) when the
+        engine switches context, and the driver resets the engine. Captured graphs
+        replay the step as one submission and skip this."""
+        torch.xpu.synchronize(self.device)
+        torch.distributed.barrier(group=self.cpu_group)
+
     def _kernel_input(self, i: int, hidden, forward_batch, ple_batch):
         """The streams layer ``i``'s kernel reads, int bf16 [rows, 8192]. Layer 0 gets
         the embedding widened into the streams; a later layer the previous layer's
@@ -609,11 +644,16 @@ class MonoQwen4:
         aux_hidden_states = AuxHiddenStateList()
         prepared_norm = None
         n = len(layers)
+        # an eager step (the graph warmup) launches each kernel with both cards idle
+        # and both ranks at it: see _align_ranks
+        eager = not torch.xpu.is_current_stream_capturing()
         for i in range(n):
             layer = layers[i]
             if i + 1 < n and layers[i + 1].ple is not None:
+                # on this stream: a gather on the prefetch stream makes the engine
+                # preempt the layer kernel spinning on the peer, past its timeout
                 layers[i + 1].ple.start_prefetch(
-                    batch=ple_batch, forward_batch=forward_batch
+                    batch=ple_batch, forward_batch=forward_batch, on_current_stream=True
                 )
             kernel = self.kernels[i]
             if (
@@ -625,6 +665,8 @@ class MonoQwen4:
                 out = torch.empty(
                     rows, ops.STREAMS, dtype=torch.bfloat16, device=streams.device
                 )
+                if eager:
+                    self._align_ranks()
                 if self.kinds[i] == "linear":
                     if state_idx is None:
                         state_idx = forward_batch_state_index(backend, rows)

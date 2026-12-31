@@ -9,9 +9,12 @@
 #include <sycl/sycl.hpp>
 #include <type_traits>
 
+#include <cstdlib>
+
 #include "SYCLHelpers.h"
 #include "Utils.h"
 #include "cutlass/float8.h"
+#include "kernels/qsa/qsa_mqa_prefill_dpas_xe20.hpp"
 #include "sgl_kernel_export.h"
 
 namespace {
@@ -180,6 +183,61 @@ float inverse_scale(std::optional<double> score_scale) {
   return static_cast<float>(1.0 / scale);
 }
 
+// The DPAS prefill kernel reads Q and K through 2D block loads, whose surface base
+// must be 64-byte aligned, and addresses rows * 4 row-heads and the fp32 output
+// row pitch (keys * 4 bytes) through 24-bit payload fields.
+bool use_dpas_prefill(const at::Tensor& q, const at::Tensor& k, int rows, int columns) {
+  constexpr int64_t kMaxSurfaceRows = int64_t{1} << 22;
+  static const bool legacy = [] {
+    const char* e = std::getenv("SGL_QSA_MQA_LEGACY_PREFILL");
+    return e != nullptr && e[0] == '1';
+  }();
+  return !legacy && q.scalar_type() == at::kBFloat16 && reinterpret_cast<uintptr_t>(q.data_ptr()) % 64 == 0 &&
+         reinterpret_cast<uintptr_t>(k.data_ptr()) % 64 == 0 && rows <= kMaxSurfaceRows &&
+         columns <= kMaxSurfaceRows;
+}
+
+void launch_dpas_prefill(
+    sycl::queue& queue,
+    const at::Tensor& q,
+    const at::Tensor& k,
+    const at::Tensor& row_starts,
+    const at::Tensor& row_ends,
+    at::Tensor& out,
+    int rows,
+    int columns,
+    float inv_scale) {
+  namespace dp = qsa_mqa_prefill_xe20;
+  float* logits = out.data_ptr<float>();
+  // 2D block stores need a 64-byte aligned base and a row pitch of >= 64 bytes in
+  // 16-byte steps; otherwise the same kernel stores with scattered writes.
+  const bool store2d = columns % 4 == 0 && columns >= 16 && reinterpret_cast<uintptr_t>(logits) % 64 == 0;
+  const dp::LaunchShape shape = dp::launch_shape(rows, columns);
+  auto launch = [&](auto st2d) {
+    constexpr bool kStore2d = decltype(st2d)::value;
+    sycl_kernel_submit(
+        shape.global,
+        shape.local,
+        queue,
+        dp::QsaMqaPrefillDpasKernel<kStore2d>{
+            reinterpret_cast<const uint16_t*>(q.data_ptr()),
+            reinterpret_cast<const uint16_t*>(k.data_ptr()),
+            row_starts.data_ptr<int32_t>(),
+            row_ends.data_ptr<int32_t>(),
+            logits,
+            rows,
+            columns,
+            shape.ntiles,
+            shape.ktg,
+            shape.kt_eff,
+            inv_scale});
+  };
+  if (store2d)
+    launch(std::true_type{});
+  else
+    launch(std::false_type{});
+}
+
 void check_same_device(const at::Tensor& q, const at::Tensor& tensor) {
   CHECK_INPUT(tensor);
   TORCH_CHECK(q.device() == tensor.device(), "QSA MQA tensors must be on the same device");
@@ -211,8 +269,12 @@ SGL_KERNEL_EXPORT at::Tensor qsa_mqa_prefill(
   const int rows = static_cast<int>(q.size(0));
   const int columns = static_cast<int>(k.size(0));
   if (!rows || !columns) return out;
-  const int tiles = (columns - 1) / kColumnsPerTile + 1;
   auto& queue = at::xpu::getCurrentXPUStream().queue();
+  if (use_dpas_prefill(q, k, rows, columns)) {
+    launch_dpas_prefill(queue, q, k, row_starts, row_ends, out, rows, columns, scale);
+    return out;
+  }
+  const int tiles = (columns - 1) / kColumnsPerTile + 1;
   auto launch = [&](auto* input) {
     using T = std::remove_pointer_t<decltype(input)>;
     sycl_kernel_submit(

@@ -110,6 +110,7 @@
 
 #include "../fail_host.hpp"
 #include "layer_config.h"
+#include "sgl_kernel/stage/xe20/host_mailbox.hpp"
 #include "sgl_kernel/stage/xe20/xmx.hpp"
 #ifndef DLFD_GRF
 #define DLFD_GRF 256
@@ -1013,14 +1014,20 @@ allreduce64(sycl::nd_item<1>& it, const Ptrs& P, uint32_t* ctrl, int reg, uint32
   float res = 0.f;
   if (lid < 64) {
     const int idx = reg * HS + wg * 64 + lid;
+#ifdef SGL_MONO_HOST_MAILBOX
+    sgl_kernel::stage::xe20::host_mbox::store32(&P.mb_peer[idx], ((uint32_t)mine << 16) | tag);
+    auto mb_load = [&]() { return sgl_kernel::stage::xe20::host_mbox::load32(&P.mb_own[idx]); };
+#else
     sys_atomic_u32(P.mb_peer[idx]).store(((uint32_t)mine << 16) | tag);
     sys_atomic_u32 own(P.mb_own[idx]);
-    uint32_t w = own.load();
+    auto mb_load = [&]() { return own.load(); };
+#endif
+    uint32_t w = mb_load();
     uint32_t spins = 0;
     uint64_t t0 = 0;
     while ((w & 0xffffu) != tag) {
       if ((++spins & 255u) == 0 && qwen4_mono::wait_gives_up(ctrl + CTL_FAIL, t0, code)) break;
-      w = own.load();
+      w = mb_load();
     }
     const float o = bf2f(w >> 16), m = bf2f(mine);
     res = rbf(P.rank == 0 ? m + o : o + m);

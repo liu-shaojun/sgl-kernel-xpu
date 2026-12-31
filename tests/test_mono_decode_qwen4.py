@@ -341,6 +341,24 @@ def _launch_full(ops, layer, step, dev, group, repeat):
             _equal_but_reserved(n, c, a) for n, c, a in zip(caches_names, caches, after)
         )
     res["fail_code"] = int(layer.status()[2])
+    n_time = int(os.environ.get("MLKR_TIME", "0"))
+    if n_time:  # debug: per-launch time of back-to-back launches (both ranks start together)
+        import time
+
+        import torch.distributed as dist
+
+        for _ in range(5):
+            layer(hidden, positions, meta, out)
+        torch.xpu.synchronize(dev)
+        dist.barrier(group)
+        t0 = time.perf_counter()
+        for _ in range(n_time):
+            layer(hidden, positions, meta, out)
+        torch.xpu.synchronize(dev)
+        res["us_per_launch"] = (time.perf_counter() - t0) / n_time * 1e6
+        res["health_after_timing"] = int(layer.status()[2])
+    if os.environ.get("MLKR_DUMP_SCRATCH") and hasattr(layer, "handle"):  # debug: MLKR_PROF stamps
+        res["prof"] = list(torch.ops.sgl_kernel.qwen4_full_rows_read_prof(layer.handle))
     return res
 
 
@@ -378,6 +396,26 @@ def _launch_linear(ops, layer, step, dev, group, repeat):
             same = same and all(torch.equal(a, b) for a, b in zip(now, first))
         res["repeat_identical"] = same
     res["health"] = int(layer.health())
+    n_time = int(os.environ.get("MLKR_TIME", "0"))
+    if n_time:  # debug: per-launch time of back-to-back launches (both ranks start together)
+        import time
+
+        for _ in range(5):
+            layer(hidden, positions, state_idx, out)
+        torch.xpu.synchronize(dev)
+        dist.barrier(group)
+        t0 = time.perf_counter()
+        gap = float(os.environ.get("MLKR_TIME_GAP_MS", "0"))
+        for _ in range(n_time):
+            layer(hidden, positions, state_idx, out)
+            if gap:  # debug: idle gap between launches (both ranks keep pace through the kernel's all-reduces)
+                torch.xpu.synchronize(dev)
+                time.sleep(gap * 1e-3)
+        torch.xpu.synchronize(dev)
+        res["us_per_launch"] = (time.perf_counter() - t0) / n_time * 1e6
+        res["health_after_timing"] = int(layer.health())
+    if os.environ.get("MLKR_DUMP_SCRATCH") and hasattr(layer, "handle"):  # debug: kernel intermediates
+        res["scratch"] = torch.ops.sgl_kernel.qwen4_linear_rows_scratch(layer.handle).cpu()
     return res
 
 
@@ -490,7 +528,8 @@ def _worker(rank, init_path, jobs_path, conn):
         held[kind] = make(rank, WEIGHT_SEED)  # the [N][K] storage of the routed experts
         weights[kind] = {n: _to(t, dev) for n, t in held[kind].items()}
     # one kernel instance (and one mailbox of the pool) for each kernel the jobs use
-    pool = ops.MailboxPool(len(KERNELS), ops.mailbox_stride(), rank, group, dev)
+    pool_cls = ops.HostMailboxPool if ops.host_mailbox_enabled() else ops.MailboxPool
+    pool = pool_cls(len(KERNELS), ops.mailbox_stride(), rank, group, dev)
     layers = {}
     for i, (kind, kernel) in enumerate(KERNELS):
         if kind in weights and any(

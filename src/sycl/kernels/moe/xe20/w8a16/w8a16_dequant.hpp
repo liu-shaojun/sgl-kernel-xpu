@@ -191,6 +191,63 @@ CUTE_DEVICE void e4m3_reorder_dequant(
   });
 }
 
+// [impl node 3] cute's own 8-bit -> BF16 subgroup reorder (same atom, same chunk walk as
+// cute::reorder_impl, so the bf16 values are bit-identical), restricted to the chunks whose
+// destination values fall in piece P of NP equal, contiguous pieces of the destination WI
+// fragment. Used to dequantize a k-block's B fragment in pieces that are interleaved with the
+// DPAS of the previous piece.
+// ToSlot: write piece P into a separate compact buffer `slot` (piece-local value offsets)
+// instead of into dst itself; dst then only supplies the destination layout.
+template <int P, int NP, bool ToSlot = false, class SEngine, class SLayoutWI, class SLayout, class DEngine,
+          class DLayoutWI, class DLayout>
+CUTE_DEVICE void reorder_piece(
+    SubgroupTensor<SEngine, SLayoutWI, SLayout> const& src, SubgroupTensor<DEngine, DLayoutWI, DLayout>& dst,
+    typename DEngine::element_type* slot = nullptr) {
+  using SType = typename SEngine::element_type;
+  using DType = typename DEngine::element_type;
+  static_assert(size(DLayoutWI{}) == size(SLayoutWI{}), "broadcasting reorders are not split");
+  using SL0 = decltype(cute::detail::subbyte_sg_tv_swizzle<SType>(project_strides(SLayout{})));
+  using DL0 = decltype(cute::detail::subbyte_sg_tv_swizzle<DType>(project_strides(DLayout{})));
+  using Atom = decltype(choose_xe_reorder_impl<SType, DType>(SL0{}, DL0{}));
+  using RegistersSrc = typename Atom::SRegisters;
+  using RegistersDst = typename Atom::DRegisters;
+  using RegTypeSrc = typename remove_extent<RegistersSrc>::type;
+  using RegTypeDst = typename remove_extent<RegistersDst>::type;
+  constexpr int RegNumSrc = extent<RegistersSrc>::value;
+  constexpr int RegNumDst = extent<RegistersDst>::value;
+  static constexpr int values = size(SL0{}) / size<0>(SL0{});
+  static constexpr int vchunk = sizeof_bits_v<RegistersSrc> / sizeof_bits_v<SType>;
+  static_assert(values % NP == 0, "pieces must split the fragment evenly");
+  static constexpr int piece_vals = values / NP;
+
+  using RLayout = decltype(coalesce(composition(right_inverse(DL0{}), SL0{})));
+  using VRLayout = decltype(composition(
+      composition(Layout<Shape<intel::_SGSize, Int<values>>, Stride<_0, _1>>{}, RLayout{}),
+      Layout<Shape<_1, Int<values>>, Stride<_0, intel::_SGSize>>{}));
+
+  for_each(make_int_sequence<values / vchunk>{}, [&](auto ci) {
+    constexpr int sv = decltype(ci)::value * vchunk;
+    constexpr int dv = VRLayout{}(sv);
+    if constexpr (dv / piece_vals == P) {
+      static_assert(dv % piece_vals + vchunk <= piece_vals, "a reorder chunk straddles two pieces");
+      // Byte copies in/out of the fragments (char-typed access): reading the packed fragment
+      // through a vector type the 2D-load asm did not write lets the optimizer treat the
+      // (non-volatile) load asm as dead and drop it (seen in the vISA: one k-block's A/B
+      // loads disappeared). memcpy keeps the dependency; SROA turns it back into registers.
+      RegTypeSrc s_tmp[RegNumSrc];
+      RegTypeDst d_tmp[RegNumDst];
+      __builtin_memcpy(s_tmp, raw_pointer_cast(src.data() + sv), sizeof(s_tmp));
+      cute::detail::explode(
+          cute::detail::CallReorder<Atom>{}, s_tmp, make_int_sequence<RegNumSrc>{}, d_tmp, make_int_sequence<RegNumDst>{});
+      if constexpr (ToSlot) {
+        __builtin_memcpy(slot + (dv - P * piece_vals), d_tmp, sizeof(d_tmp));
+      } else {
+        __builtin_memcpy(raw_pointer_cast(dst.data() + dv), d_tmp, sizeof(d_tmp));
+      }
+    }
+  });
+}
+
 template <class SEngine, class SLayoutWI, class SLayout, class DEngine, class DLayoutWI, class DLayout>
 CUTE_DEVICE void e4m3_reorder_dequant_scalar(
     SubgroupTensor<SEngine, SLayoutWI, SLayout> const& src,

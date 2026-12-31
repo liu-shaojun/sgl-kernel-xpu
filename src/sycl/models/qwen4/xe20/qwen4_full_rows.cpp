@@ -113,7 +113,7 @@ int64_t init(int64_t max_pt_w, int64_t mb_own, int64_t mb_peer, int64_t rank, in
   TORCH_CHECK(mb_own != 0 && mb_peer != 0, "full rows: mailbox pointers not set");
   TORCH_CHECK(mb_own != mb_peer, "full rows: the mailbox pair must be this rank's region and the peer's");
   TORCH_CHECK(max_pt_w > 0, "full rows: bad page-table width ", max_pt_w);
-  qwen4_mono::require_resident((int)device_index, "full rows");
+  qwen4_mono::require_resident((int)device_index, "full rows", dlfdm::PG);
   LayerState s;
   s.max_pt_w = (int)max_pt_w;
   s.scratch_bytes = dlfdm::scratch_bytes((int)max_pt_w * dlfdm::CPAGE);
@@ -145,7 +145,7 @@ void run(const std::vector<at::Tensor>& inputs, at::Tensor& out, int64_t rank, i
   TORCH_CHECK(hid.dim() == 2, "full rows run: in.hidden_states must be [rows][", kHidden, "]");
   const int rows = (int)hid.size(0);
   TORCH_CHECK(
-      rows >= 2 && rows <= dlfdm::MR, "full rows run: rows ", rows, " outside the kernel's range [2, ", dlfdm::MR, "]");
+      rows >= 1 && rows <= dlfdm::MR, "full rows run: rows ", rows, " outside the kernel's range [1, ", dlfdm::MR, "]");
   TORCH_CHECK(
       hid.size(1) == kHidden && hid.scalar_type() == at::kBFloat16 && hid.is_contiguous(),
       "full rows run: in.hidden_states must be contiguous bf16 [rows][",
@@ -237,6 +237,14 @@ std::vector<int64_t> read_ctrl(int64_t handle) {
   return {(int64_t)(ctl[dlfdm::CTL_LAUNCH] / dlfdm::NWG), (int64_t)ctl[dlfdm::CTL_BAR], (int64_t)ctl[dlfdm::CTL_FAIL]};
 }
 
+// debug (MLKR_PROF builds): the prof stamps, uint64 [16 pwg][28] at control-block byte 512
+std::vector<int64_t> read_prof(int64_t handle) {
+  LayerState& s = layer_state(handle);
+  std::vector<int64_t> v(16 * dlfdm::PROF_SLOTS);
+  queue_of(s.dev).memcpy(v.data(), static_cast<char*>(s.scratch.data_ptr()) + 512, v.size() * 8).wait();
+  return v;
+}
+
 // links an instance's fail word to slot `slot` of its pinned host copy
 void link_fail_host(int64_t handle, const at::Tensor& host, int64_t slot, double deadline_s) {
   LayerState& s = layer_state(handle);
@@ -272,6 +280,8 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.impl("qwen4_full_rows_run", torch::kXPU, &run);
   m.def("qwen4_full_rows_read_ctrl(int handle) -> int[]");
   m.impl("qwen4_full_rows_read_ctrl", c10::DispatchKey::BackendSelect, &read_ctrl);
+  m.def("qwen4_full_rows_read_prof(int handle) -> int[]");
+  m.impl("qwen4_full_rows_read_prof", c10::DispatchKey::BackendSelect, &read_prof);
   m.def("qwen4_full_rows_link_fail_host(int handle, Tensor host, int slot, float deadline_s) -> ()");
   m.impl("qwen4_full_rows_link_fail_host", torch::kCPU, &link_fail_host);
   m.def("qwen4_full_rows_shutdown(int handle) -> ()");

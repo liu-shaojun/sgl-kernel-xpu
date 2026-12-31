@@ -182,9 +182,15 @@ def model_disable_reasons(model: torch.nn.Module, hf_config: Any, copies: dict) 
         return [
             "this sgl-kernel-xpu build has no mono decode kernels (USE_MONO_DECODE)"
         ]
-    device = next(model.parameters()).device
+    # the first device parameter: host-offloaded tables (PLE, token embedding) stay on the CPU
+    device = next(
+        (p.device for p in model.parameters() if p.device.type != "cpu"),
+        torch.device("cpu"),
+    )
     if not ops.is_supported(device):
-        return [f"{device} is not an Xe2 GPU with 32 Xe cores"]
+        return [
+            f"{device} is not an Xe2 GPU with the {ops.resident_wgs()} Xe cores the kernels keep resident"
+        ]
     from .runtime import kernel_kinds, layer_modules
 
     try:
@@ -211,9 +217,19 @@ def build(model, hf_config, context):
     return MonoQwen4(model, hf_config, context)
 
 
+def _resident_blocks() -> int:
+    """The launch grid of the kernels SGLang may pick on every step: the multi-row kernels'
+    resident work-groups (the build's MONO_PG; they also serve 1-row steps on a device
+    without the one-row kernels' 32 Xe cores)."""
+    try:
+        return ops.resident_wgs() if ops.is_available() else 32
+    except Exception:  # noqa: BLE001
+        return 32
+
+
 SPEC = MonoSpec(
     name="qwen4_moe_35b_a3b_fp8",
-    devices={ISA: DeviceLimits(widths=WIDTHS, tp_sizes=(2,), resident_blocks=32)},
+    devices={ISA: DeviceLimits(widths=WIDTHS, tp_sizes=(2,), resident_blocks=_resident_blocks())},
     features=frozenset(),
     requires=Requirements(
         dtypes=frozenset({"bfloat16"}),

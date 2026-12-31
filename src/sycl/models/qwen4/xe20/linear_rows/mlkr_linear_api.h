@@ -44,6 +44,7 @@ extern "C" {
 
 MLKR_API int mlkr_linear_num_ptrs(void);  // 38
 MLKR_API int mlkr_linear_max_rows(void);  // 8
+MLKR_API int mlkr_linear_resident_wgs(void);  // work-groups launched (all co-resident, one per Xe core)
 MLKR_API size_t mlkr_linear_scratch_bytes(void);
 MLKR_API size_t mlkr_linear_mailbox_bytes(void);
 MLKR_API size_t mlkr_linear_health_offset_bytes(void);  // uint32 sticky health word in scratch (0 = healthy)

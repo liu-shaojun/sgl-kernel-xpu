@@ -54,6 +54,7 @@
 #include <vector>
 
 #include "../fail_host.hpp"
+#include "sgl_kernel/stage/xe20/host_mailbox.hpp"
 #include "sgl_kernel/stage/xe20/xmx.hpp"
 
 namespace mlk {
@@ -691,7 +692,11 @@ inline void allreduce64(
   if (c.lid < 32) {
     const uint32_t v =
         static_cast<uint32_t>(bfbits(src[2 * c.lid])) | (static_cast<uint32_t>(bfbits(src[2 * c.lid + 1])) << 16);
+#ifdef SGL_MONO_HOST_MAILBOX
+    sgl_kernel::stage::xe20::host_mbox::store64(&P.mb_peer[base + c.lid], mb_word(v, tag));
+#else
     sys_u64(P.mb_peer[base + c.lid]).store(mb_word(v, tag));
+#endif
   }
   if constexpr (PF > 0) {
     bar(c);  // every payload store is issued before the spare lanes start reading
@@ -706,12 +711,17 @@ inline void allreduce64(
     }
   }
   if (c.lid < 32) {
-    uint64_t w = sys_u64(P.mb_own[base + c.lid]).load();
+#ifdef SGL_MONO_HOST_MAILBOX
+    auto mb_load = [&]() { return sgl_kernel::stage::xe20::host_mbox::load64(&P.mb_own[base + c.lid]); };
+#else
+    auto mb_load = [&]() { return sys_u64(P.mb_own[base + c.lid]).load(); };
+#endif
+    uint64_t w = mb_load();
     uint32_t spins = 0;
     uint64_t t0 = 0;
     while (!mb_match(w, tag)) {
       if ((++spins & 255u) == 0 && qwen4_mono::wait_gives_up(c.health, t0, code)) break;
-      w = sys_u64(P.mb_own[base + c.lid]).load();
+      w = mb_load();
     }
     const uint32_t pv = mb_val(w);
     dst[2 * c.lid] = bf(src[2 * c.lid] + bflo(pv));

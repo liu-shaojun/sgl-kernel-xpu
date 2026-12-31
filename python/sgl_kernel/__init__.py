@@ -109,7 +109,13 @@ from sgl_kernel.flash_compress_128 import (
     flash_compress128_decode,
     flash_compress128_prefill,
 )
-from sgl_kernel.hc import hc_combine, hc_combine_norm, hc_gate_mix, hc_silu
+from sgl_kernel.hc import (
+    hc_boundary,
+    hc_combine,
+    hc_combine_norm,
+    hc_gate_mix,
+    hc_silu,
+)
 
 try:
     from sgl_kernel.fp8_paged_mqa_logits import fp8_paged_mqa_logits_triton
@@ -118,7 +124,13 @@ except ImportError:
     # fp8_paged_mqa_logits_triton will simply be unavailable.
     fp8_paged_mqa_logits_triton = None
 from sgl_kernel.fused_norm_rope_v2 import compress_norm_rope_store
-from sgl_kernel.gdn_attn import gated_delta_rule, gated_delta_rule_verify, gdn_attention
+from sgl_kernel.gdn_attn import (
+    gated_delta_rule,
+    gated_delta_rule_verify,
+    gdn_attention,
+    qwen4_gdn_prefill_chain,
+    qwen4_gdn_prefill_chain_supported,
+)
 
 hadamard_transform = torch.ops.sgl_kernel.hadamard_transform
 fused_q_indexer_rope_hadamard_quant = (

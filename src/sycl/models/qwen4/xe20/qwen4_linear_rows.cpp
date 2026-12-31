@@ -114,6 +114,9 @@ int64_t num_ptrs() {
 int64_t max_rows() {
   return (int64_t)mlkr_linear_max_rows();
 }
+int64_t resident_wgs() {
+  return (int64_t)mlkr_linear_resident_wgs();
+}
 int64_t mailbox_bytes() {
   return (int64_t)mlkr_linear_mailbox_bytes();
 }
@@ -124,7 +127,7 @@ int64_t mailbox_bytes() {
 int64_t init(int64_t mb_own, int64_t mb_peer, int64_t device_index) {
   TORCH_CHECK(mb_own != 0 && mb_peer != 0, "linear rows: mailbox pointers not set");
   TORCH_CHECK(mb_own != mb_peer, "linear rows: the mailbox pair must be this rank's region and the peer's");
-  qwen4_mono::require_resident((int)device_index, "linear rows");
+  qwen4_mono::require_resident((int)device_index, "linear rows", mlkr_linear_resident_wgs());
   TORCH_CHECK(mlkr_linear_num_ptrs() == kWeights + 10, "linear rows: the kernel's pointer count changed");
   LayerState s;
   // zero ONCE: the tag counters and the health word live on the device
@@ -221,6 +224,11 @@ int64_t health(int64_t handle) {
   return (int64_t)h;
 }
 
+// debug: the instance's scratch (control words then float regions; layout in the kernel's part1)
+at::Tensor scratch(int64_t handle) {
+  return layer_state(handle).scratch;
+}
+
 // links an instance's health word to slot `slot` of its pinned host copy
 void link_fail_host(int64_t handle, const at::Tensor& host, int64_t slot, double deadline_s) {
   LayerState& s = layer_state(handle);
@@ -248,12 +256,16 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.impl("qwen4_linear_rows_num_ptrs", c10::DispatchKey::BackendSelect, &num_ptrs);
   m.def("qwen4_linear_rows_max_rows() -> int");
   m.impl("qwen4_linear_rows_max_rows", c10::DispatchKey::BackendSelect, &max_rows);
+  m.def("qwen4_linear_rows_resident_wgs() -> int");
+  m.impl("qwen4_linear_rows_resident_wgs", c10::DispatchKey::BackendSelect, &resident_wgs);
   m.def("qwen4_linear_rows_mailbox_bytes() -> int");
   m.impl("qwen4_linear_rows_mailbox_bytes", c10::DispatchKey::BackendSelect, &mailbox_bytes);
   m.def("qwen4_linear_rows_init(int mb_own, int mb_peer, int device_index) -> int");
   m.impl("qwen4_linear_rows_init", c10::DispatchKey::BackendSelect, &init);
   m.def("qwen4_linear_rows_run(Tensor[] inputs, Tensor(a!) out, int handle) -> ()");
   m.impl("qwen4_linear_rows_run", torch::kXPU, &run);
+  m.def("qwen4_linear_rows_scratch(int handle) -> Tensor");
+  m.impl("qwen4_linear_rows_scratch", c10::DispatchKey::BackendSelect, &scratch);
   m.def("qwen4_linear_rows_health(int handle) -> int");
   m.impl("qwen4_linear_rows_health", c10::DispatchKey::BackendSelect, &health);
   m.def("qwen4_linear_rows_link_fail_host(int handle, Tensor host, int slot, float deadline_s) -> ()");

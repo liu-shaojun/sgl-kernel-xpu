@@ -30,13 +30,16 @@ option(USE_MLA_SPARSE_FUSED "Build the fused (single-pass) sparse MLA decode ker
 # The mono decode kernels serve one model family on one architecture; building
 # them is opt-in.
 option(USE_MONO_DECODE "Build the Xe2 mono decode layer kernels (Qwen3.5 / Qwen3.6 MoE and Qwen4 MoE, TP2)" OFF)
+# Qwen4 mono all-reduce mailboxes in pinned host memory instead of the peer card's
+# memory, for two GPUs without peer access (e.g. on two root ports of a client CPU).
+option(USE_MONO_HOST_MAILBOX "Qwen4 mono kernels exchange TP2 all-reduce words through host memory" OFF)
 # Master runtime-JIT switch (opt-in, default OFF). When ON, kernels that support
 # runtime codegen (currently FMHA decode/prefill) are compiled on demand via
 # src/jit instead of being instantiated ahead of time. Enable with USE_SYCL_JIT=ON
 # (or 1 / On) as a CMake option or environment variable.
 option(USE_SYCL_JIT "Enable runtime-JIT kernels (opt-in; drops their AOT .so instances)" OFF)
 
-foreach(_toggle USE_MOE USE_FMHA USE_GDN USE_MLA USE_QSA USE_MLA_SPARSE_FUSED USE_MONO_DECODE USE_SYCL_JIT)
+foreach(_toggle USE_MOE USE_FMHA USE_GDN USE_MLA USE_QSA USE_MLA_SPARSE_FUSED USE_MONO_DECODE USE_MONO_HOST_MAILBOX USE_SYCL_JIT)
     if(DEFINED ENV{${_toggle}} AND NOT "$ENV{${_toggle}}" STREQUAL "")
         # Normalize the env value so 1 / On / ON / on / true / yes all enable and
         # 0 / Off / OFF / false / no disable, independent of CMake's if(<string>)
@@ -143,6 +146,7 @@ if(NOT USE_GDN)
     list(FILTER device_cpp EXCLUDE REGEX "/gdn_attention\\.cpp$")
     list(FILTER device_cpp EXCLUDE REGEX "/gdn_attn/chunk_gated_delta_rule\\.cpp$")
     list(FILTER device_cpp EXCLUDE REGEX "/gdn_attn_workspace\\.cpp$")
+    list(FILTER device_cpp EXCLUDE REGEX "/Qwen4GdnPrefillChainEsimdXe20\\.cpp$")
 endif()
 if(NOT USE_MLA)
     list(FILTER device_cpp EXCLUDE REGEX "/mla_(decode|prefill|sparse_decode|sparse_prefill)\\.cpp$")
@@ -281,3 +285,27 @@ endif()
 if(TARGET sgl-ops-sycl-qwen4_linear_rows)
     target_link_libraries(sgl-ops-sycl-qwen4_linear_rows PUBLIC sgl-ops-sycl-qwen4_linear_rows_kernel)
 endif()
+# Qwen4 kernel variants (scoped to the kernel targets so toggling them does not rebuild the rest):
+#   USE_MONO_HOST_MAILBOX -> all-reduce words through pinned host memory (no peer access)
+#   MONO_PG               -> resident (physical) work-groups of the kernels that run their 32 logical
+#                            units as virtual work-groups (one per Xe core: 32 on B70, 16 on the 20-core B60)
+if(DEFINED ENV{MONO_PG} AND NOT "$ENV{MONO_PG}" STREQUAL "")
+    set(MONO_PG "$ENV{MONO_PG}")
+endif()
+foreach(_qk sgl-ops-sycl-qwen4_full_decode sgl-ops-sycl-qwen4_full_rows
+            sgl-ops-sycl-decoder_layer_linear_decode sgl-ops-sycl-qwen4_linear_rows_kernel)
+    if(TARGET ${_qk})
+        if(USE_MONO_HOST_MAILBOX)
+            target_compile_definitions(${_qk} PRIVATE SGL_MONO_HOST_MAILBOX)
+        endif()
+        if(MONO_PG)
+            target_compile_definitions(${_qk} PRIVATE MLKR_PG=${MONO_PG})
+        endif()
+        if(DEFINED ENV{MONO_EXP} AND NOT "$ENV{MONO_EXP}" STREQUAL "" AND NOT "$ENV{MONO_EXP}" STREQUAL "0")
+          target_compile_definitions(${_qk} PRIVATE MLKR_EXP=$ENV{MONO_EXP})
+        endif()
+        if(DEFINED ENV{MONO_PROF} AND NOT "$ENV{MONO_PROF}" STREQUAL "" AND NOT "$ENV{MONO_PROF}" STREQUAL "0")
+            target_compile_definitions(${_qk} PRIVATE MLKR_PROF)
+        endif()
+    endif()
+endforeach()

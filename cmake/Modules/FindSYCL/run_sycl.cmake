@@ -97,6 +97,15 @@ endforeach()
 
 # string(APPEND SYCL_host_compiler_flags "\"")
 set(SYCL_host_compiler "-fsycl-host-compiler=${SYCL_host_compiler}")
+# ESIMD sources (*Esimd*.cpp): the host compiler cannot parse the ESIMD headers (__regcall, clang vector types),
+# so the SYCL compiler builds their host side too, with the host flags scoped to the host pass.
+if(source_file MATCHES "Esimd[^/]*\\.cpp$")
+  set(SYCL_host_compiler)
+  set(SYCL_host_compiler_flags)
+  foreach(flag ${CMAKE_HOST_FLAGS})
+    list(APPEND SYCL_host_compiler_flags -Xarch_host ${flag})
+  endforeach()
+endif()
 
 # SYCL_execute_process - Executes a command with optional command echo and status message.
 #

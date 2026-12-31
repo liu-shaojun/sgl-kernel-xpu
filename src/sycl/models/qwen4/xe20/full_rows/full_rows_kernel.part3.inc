@@ -2,11 +2,10 @@
 
 // UP [8192][256] bf16 for the WG's 64 hidden columns x 4 streams (256 rows = 16 tiles: tile tt = sgid / 2 ->
 // rows (tt/4)*2048 + wg*64 + (tt%4)*16 + lane; K split in 2: k-blocks ks + 2 i, i < 8)
-static inline void hc_up_load_d(sycl::nd_item<1>& it, const uint16_t* wup, v8u32 (&wv)[8]) {
+static inline void hc_up_load_d(sycl::nd_item<1>& it, int wg, const uint16_t* wup, v8u32 (&wv)[8]) {
   auto sg = it.get_sub_group();
   const int sgid = sg.get_group_linear_id();
   const int lane = sg.get_local_linear_id();
-  const int wg = it.get_group(0);
   const int tt = sgid / 2, ks = sgid % 2;
   const uint16_t* wr = wup + (size_t)((tt / 4) * HS + wg * 64 + (tt % 4) * 16 + lane) * LOWR + ks * 16;
 #pragma unroll
@@ -15,11 +14,10 @@ static inline void hc_up_load_d(sycl::nd_item<1>& it, const uint16_t* wup, v8u32
 }
 // gate input g = silu(rbf(gp[0] + gp[1]) / 4) (bf16) of every row -> AK; sigmoid gate x normed own columns, mean
 // of the 4 streams -> mixout[r][wg*64 + c] (bf16) and S[S_MID + 4096 + r*64 + c] (float of the bf16)
-template <int MP>
+template <int MP, int NSLOT = 2>
 static inline void
-hc_up_d(sycl::nd_item<1>& it, int R, const float* gpart, v8u32 (&wv)[8], float* S, uint16_t* mixout) {
+hc_up_d(sycl::nd_item<1>& it, int wg, int R, const float* gpart, v8u32 (&wv)[8], float* S, uint16_t* mixout) {
   const int lid = it.get_local_linear_id();
-  const int wg = it.get_group(0);
   auto sg = it.get_sub_group();
   const int sgid = sg.get_group_linear_id();
   const int lane = sg.get_local_linear_id();
@@ -31,7 +29,11 @@ hc_up_d(sycl::nd_item<1>& it, int R, const float* gpart, v8u32 (&wv)[8], float* 
     for (int r = 0; r < MP; ++r) {
       v[r] = 0;
       if (r < R) {
-        const float d = rbf(gpart[r * 256 + lid] + gpart[(MR + r) * 256 + lid]);
+        float gs = gpart[r * 256 + lid];
+#pragma unroll
+        for (int j = 1; j < NSLOT; ++j)
+          gs += gpart[(j * MR + r) * 256 + lid];
+        const float d = rbf(gs);
         v[r] = f2bf(silu(d / (float)HC));
       }
     }
@@ -69,11 +71,104 @@ hc_up_d(sycl::nd_item<1>& it, int R, const float* gpart, v8u32 (&wv)[8], float* 
   wg_bar(it);
 }
 
+// Two-unit UP (NWG == 2 PG): SG half hu = sgid >> 4 takes unit u = pwg + PG hu, n-tile t = sgid & 15 (stream
+// t >> 2, columns u*64 + (t & 3)*16 + lane) over the full K = 256 (first 8 k-blocks in wv from hc_up_load2_d).
+// The gate input (sum of the NSLOT DOWN partial slots) is unit-independent and built once.
+// Outputs as hc_up_d for both units; the mixed float copies at S[S_MID + 4096 + hu*512 + r*64 + c].
+static inline void hc_up_load2_d(sycl::nd_item<1>& it, int pwg, const uint16_t* wup, v8u32 (&wv)[8]) {
+  auto sg = it.get_sub_group();
+  const int sgid = sg.get_group_linear_id();
+  const int lane = sg.get_local_linear_id();
+  const int u = pwg + PG * (sgid >> 4), t = sgid & 15;
+  const uint16_t* wr = wup + (size_t)((t >> 2) * HS + u * 64 + (t & 3) * 16 + lane) * LOWR;
+#pragma unroll
+  for (int i = 0; i < 8; ++i)
+    wv[i] = *reinterpret_cast<const v8u32*>(wr + i * 16);
+}
+template <int MP, int NSLOT>
+static inline void hc_up2_d(
+    sycl::nd_item<1>& it,
+    const int* SI,
+    int R,
+    const uint16_t* src0,
+    const uint16_t* wn0,
+    const float* gpart0,
+    const uint16_t* wup0,
+    const v8u32 (&wv)[8],
+    float* S0,
+    uint16_t* mixout0) {
+  const int z = SI[I_ZERO];
+  float* S = S0 + z;
+  const uint16_t *src = src0 + z, *wn = wn0 + z, *wup = wup0 + z;
+  const float* gpart = gpart0 + z;
+  uint16_t* mixout = mixout0 + z;
+  const int pwg = SI[I_PWG];
+  const int lid = it.get_local_linear_id();
+  auto sg = it.get_sub_group();
+  const int sgid = sg.get_group_linear_id();
+  const int lane = sg.get_local_linear_id();
+  uint16_t* AK = reinterpret_cast<uint16_t*>(S + S_BIG);  // [256][MP] bf16
+  float* UPS = S + S_BIG + 4096;                          // [2][MR][256] gate x normed
+  {  // gate input: WI (row lid / 64, k 4 (lid % 64) .. +3)
+    const int r = lid >> 6, n0 = 4 * (lid & 63);
+    float a[4] = {0.f, 0.f, 0.f, 0.f};
+    if (r < R) {
+#pragma unroll
+      for (int j = 0; j < NSLOT; ++j) {
+        const sycl::float4 v = *reinterpret_cast<const sycl::float4*>(gpart + (j * MR + r) * 256 + n0);
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+          a[i] = j == 0 ? v[i] : a[i] + v[i];
+      }
+    }
+    if (r < MP) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i)
+        AK[(n0 + i) * MP + r] = r < R ? f2bf(silu(rbf(a[i]) / (float)HC)) : (uint16_t)0;
+    }
+  }
+  wg_bar(it);
+  {
+    const int hu = sgid >> 4, t = sgid & 15;
+    typename DT<MP>::C acc = 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+      acc = mma_b<MP>(lda<MP>(AK + (i * 16 + lane) * MP), bnat(wv[i]), acc);
+    v8u32 w2[8];
+    const uint16_t* wr = wup + (size_t)((t >> 2) * HS + (pwg + PG * hu) * 64 + (t & 3) * 16 + lane) * LOWR;
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+      w2[i] = *reinterpret_cast<const v8u32*>(wr + (8 + i) * 16);
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+      acc = mma_b<MP>(lda<MP>(AK + ((8 + i) * 16 + lane) * MP), bnat(w2[i]), acc);
+    const int s = t >> 2, c = (t & 3) * 16 + lane, k = s * HS + (pwg + PG * hu) * 64 + c;
+    const float w1 = 1.0f + bf2f(wn[k]);
+#pragma unroll
+    for (int m = 0; m < MP; ++m) {
+      if (m < R) {
+        const float nv = bf2f(f2bf((bf2f(src[(size_t)m * HCN + k]) * S[S_SM + 256 + m * 4 + s]) * w1));
+        UPS[(hu * MR + m) * 256 + s * 64 + c] = sigm(rbf(acc[m])) * nv;
+      }
+    }
+  }
+  wg_bar(it);
+  for (int idx = lid; idx < 2 * R * 64; idx += WGS) {
+    const int hu = idx / (R * 64), q = idx - hu * R * 64, r = q / 64, c = q % 64;
+    const float* pp = UPS + (hu * MR + r) * 256 + c;
+    const float t = pp[0] + pp[64] + pp[128] + pp[192];
+    const uint16_t m = f2bf(t * 0.25f);
+    S[S_MID + 4096 + hu * 512 + r * 64 + c] = bf2f(m);
+    mixout[r * HS + (pwg + PG * hu) * 64 + c] = m;
+  }
+  wg_bar(it);
+}
+
 // ============================================================================
 template <int MP>
 static void layer_kernel(sycl::nd_item<1> it, const Ptrs P, float* S, int* SI) {
   const int lid = it.get_local_linear_id();
-  const int wg = it.get_group(0);
+  const int pwg = it.get_group(0);  // physical WG; `wg` below is the logical unit of the stage's unit loop
   auto sg = it.get_sub_group();
   const int sgid = sg.get_group_linear_id();
   const int lane = sg.get_local_linear_id();
@@ -102,10 +197,13 @@ static void layer_kernel(sycl::nd_item<1> it, const Ptrs P, float* S, int* SI) {
 
   // ---- launch epoch (device counter advanced by the kernel itself) ----
   if (lid == 0) {
-    const uint32_t prev = dev_atomic_u32(ctrl[CTL_LAUNCH]).fetch_add(1u);
+    const uint32_t prev = dev_atomic_u32(ctrl[CTL_LAUNCH]).fetch_add(arrive_inc(it));  // NWG per launch
     SI[I_MISC] = (int)((prev / (uint32_t)NWG) % 65535u + 1u);
+    SI[I_ZERO] = 0;
+    SI[I_PWG] = pwg;
   }
   sycl::group_barrier(it.get_group());
+  fprof(it, ctrl, 0);
   const uint32_t tag = (uint32_t)SI[I_MISC];
   auto pos_of = [&](int r, int a) -> int64_t { return P.positions[(size_t)a * R + r]; };
   // C output of row r, combined projection row c ([index 0..639 | qkv 640..5247]): the 3 K-split partials
@@ -115,54 +213,105 @@ static void layer_kernel(sycl::nd_item<1> it, const Ptrs P, float* S, int* SI) {
   };
 
   // ================= A: attn HC norm + DOWN =================
+  constexpr bool HC2D0 = FR_NEW && NWG == 2 * PG && MLKR_EXP != 35 && MLKR_EXP != 36;
+  constexpr bool HC2DA = HC2D0 && MLKR_EXP != 39;  // two-unit DOWN in A
+  // two-unit DOWN in I: at MP 8 it spills 7 KB kernel-wide (measured slower than the unit loop there)
+  constexpr bool HC2D = HC2D0 && MLKR_EXP != 38 && (MP <= 4 || MLKR_EXP == 42);
+  constexpr bool HC2 = FR_NEW && NWG == 2 * PG && MLKR_EXP != 35 && MLKR_EXP != 37;  // two-unit UP (B, J)
+  constexpr int NDS1 = HC2DA ? PG : 2;  // DOWN partial slots B sums
+  constexpr int NDS = HC2D ? PG : 2;    // DOWN partial slots J sums
   {
     v8u32 wv[8];
-    hc_down_load_d(it, P.a_down, wv);
-    hc_norm_down_d<MP>(it, R, P.hidden, P.a_hcn, P.a_inj, S, G1, INJ1, wv);
+    if constexpr (HC2DA) {
+      hc_down_load2_d(it, pwg, P.a_down, wv);
+      hc_down2_d<MP>(it, SI, R, P.hidden, P.a_hcn, P.a_inj, P.a_down, S, G1, INJ1, wv);
+    } else
+    for (int wg = pwg; wg < NWG; wg += PG) {
+      if (wg != pwg) wg_bar(it);
+      hc_down_load_d(it, wg, P.a_down, wv);
+      hc_norm_down_d<MP>(it, wg, R, P.hidden, P.a_hcn, P.a_inj, S, G1, INJ1, wv);
+    }
   }
   {
     v8u32 uw[8];
     const uint32_t tg = grid_arrive(it, ctrl);
-    hc_up_load_d(it, P.a_up, uw);  // B's UP rows in flight during the hand-off
+    if constexpr (HC2)
+      hc_up_load2_d(it, pwg, P.a_up, uw);
+    else
+      hc_up_load_d(it, pwg, P.a_up, uw);  // the first unit's UP rows in flight during the hand-off
     grid_wait(it, ctrl, tg, 1);
     // ================= B: attn HC UP + mix =================
-    hc_up_d<MP>(it, R, G1, uw, S, MIX1);
+    if constexpr (HC2)
+      hc_up2_d<MP, NDS1>(it, SI, R, P.hidden, P.a_hcn, G1, P.a_up, uw, S, MIX1);
+    else
+    for (int wg = pwg; wg < NWG; wg += PG) {
+      if (wg != pwg) {
+        wg_bar(it);
+        hc_up_load_d(it, wg, P.a_up, uw);
+      }
+      fill_snw(it, wg, R, P.hidden, P.a_hcn, S);
+      hc_up_d<MP, NDS1>(it, wg, R, G1, uw, S, MIX1);
+    }
   }
   // C (DPAS): 328 tiles of 16 rows of [index 0..639 | qkv 640..5247] x 3 K-splits = 984 tasks, task T = sgid*32 + wg
   // -> (tile T / 3, split T % 3); split ks streams the 32 B pairs ks + 3 i of its rows (interleaved K chunks)
   constexpr int CKS = 3;
-  const int Tc = sgid * NWG + wg;
-  const bool cact = Tc < (CROWS_ / 16) * CKS;
-  const int cks = Tc % CKS;
-  const int crow = (cact ? Tc / CKS : 0) * 16 + lane;
-  const uint8_t* cw = crow < IDX_N ? P.w_idx + (size_t)crow * HS : P.w_qkv + (size_t)(crow - IDX_N) * HS;
-  const int cnp = cact ? 2 * ((32 - cks + CKS - 1) / CKS) : 0;  // whole 64 B quads ks + 3 j
-  v8u32 cwa[4];
   {
     const uint32_t tg = grid_arrive(it, ctrl);
+    // C's first unit measured ~8 us slower than its second on the same bytes (first touch of the weight pages):
+    // a few L2 prefetches per lane of both units' rows, issued while the WG waits for the hand-off anyway
+    if constexpr (FR_NEW && MLKR_EXP == 45) {  // off: no gain in the non-PROF build (the gap was mostly stamp overhead)
+      namespace syclex = sycl::ext::oneapi::experimental;
 #pragma unroll
-    for (int q = 0; q < 4; ++q)
-      cwa[q] = *reinterpret_cast<const v8u32*>(cw + (size_t)pidx(cks, CKS, q) * 32);  // in flight during the hand-off
+      for (int hu = 0; hu < NWG / PG; ++hu) {
+        const int Tc = sgid * NWG + pwg + PG * hu;
+        if (Tc < (CROWS_ / 16) * CKS) {
+          const int cks = Tc % CKS, crow = (Tc / CKS) * 16 + lane;
+          const uint8_t* cw = crow < IDX_N ? P.w_idx + (size_t)crow * HS : P.w_qkv + (size_t)(crow - IDX_N) * HS;
+#pragma unroll
+          for (int q = 0; q < 4; q += 2)
+            syclex::prefetch((void*)(cw + (size_t)(pidx(cks, CKS, q) & ~1) * 32), 64,
+                             syclex::properties{syclex::prefetch_hint_L2});
+        }
+      }
+    }
     grid_wait(it, ctrl, tg, 2);
   }
 
   // ================= C: index + qkv projections (DPAS, W8A8 f16) ==========
+  // (the first chunk is no longer preloaded across the hand-off: gemv_pairs rotates its register ring, and a
+  // preloaded ring feeding a unit loop is the pattern that miscompiled in the linear rows kernel)
   {
     uint16_t* AK = reinterpret_cast<uint16_t*>(S + S_BIG);
     quant2048_ak<MP, false>(it, MIX1, R, S, AK, S_SM + 64, nullptr);
-    if (wg == 0 && lid < R) XSC[lid] = S[S_SM + 64 + lid];
-    typename DT<MP>::C acc = 0.f;
-    gemv_pairs<MP, false>(cw, cks, CKS, cnp, AK, cwa, acc, lane);
-    if (cact) {
+    if (pwg == 0 && lid < R) XSC[lid] = S[S_SM + 64 + lid];
+    fprof(it, ctrl, 26);
+    for (int wg = pwg; wg < NWG; wg += PG) {
+      const int Tc = sgid * NWG + wg;
+      const bool cact = Tc < (CROWS_ / 16) * CKS;
+      const int cks = Tc % CKS;
+      const int crow = (cact ? Tc / CKS : 0) * 16 + lane;
+      const uint8_t* cw = crow < IDX_N ? P.w_idx + (size_t)crow * HS : P.w_qkv + (size_t)(crow - IDX_N) * HS;
+      const int cnp = cact ? 2 * ((32 - cks + CKS - 1) / CKS) : 0;  // whole 64 B quads ks + 3 j
+      v8u32 cwa[4];
 #pragma unroll
-      for (int r = 0; r < MP; ++r)
-        if (r < R) PC[(size_t)(cks * MR + r) * CROWS_ + crow] = acc[r];
+      for (int q = 0; q < 4; ++q)
+        cwa[q] = *reinterpret_cast<const v8u32*>(cw + (size_t)pidx(cks, CKS, q) * 32);
+      typename DT<MP>::C acc = 0.f;
+      gemv_pairs<MP, false>(cw, cks, CKS, cnp, AK, cwa, acc, lane);
+      if (cact) {
+#pragma unroll
+        for (int r = 0; r < MP; ++r)
+          if (r < R) PC[(size_t)(cks * MR + r) * CROWS_ + crow] = acc[r];
+      }
+      if (wg == pwg) fprof(it, ctrl, 27);
     }
   }
   grid_sync(it, ctrl, 3);
 
   // ================= D: per-row head prep, KV store, indexer ring / compress =====
-  if (wg < 4 * R) {
+  for (int wg = pwg; wg < 4 * R; wg += PG) {  // WG-uniform trip count
+    if (wg != pwg) wg_bar(it);
     const int r = wg / 4, role = wg % 4;
     const float xsc = XSC[r];
     const int64_t p0 = pos_of(r, 0), p1 = pos_of(r, 1), p2 = pos_of(r, 2);
@@ -290,13 +439,15 @@ static void layer_kernel(sycl::nd_item<1> it, const Ptrs P, float* S, int* SI) {
 
   // ================= E: compressed-key MQA scores (every WG: a 1/32 slice of every row) ======
   {
-    int* HR = reinterpret_cast<int*>(S + S_MID);  // [row][256] per-row histograms of this WG
+    int* HR = reinterpret_cast<int*>(S + S_MID);  // [row][256] per-row histograms of this unit
     for (int idx = lid; idx < R * 512; idx += WGS)
       S[S_BIG + idx] = bf2f(IQ[idx]);
+    const float inv = 1.0f / sycl::sqrt((float)ID);
+    for (int wg = pwg; wg < NWG; wg += PG) {
+    if (wg != pwg) wg_bar(it);  // the previous unit's HG copy read HR
     for (int idx = lid; idx < R * 256; idx += WGS)
       HR[idx] = 0;
     wg_bar(it);
-    const float inv = 1.0f / sycl::sqrt((float)ID);
     for (int r = 0; r < R; ++r) {
       const int len = sycl::min(P.dec_len[r], P.sc_cap);
       float* SC = SCb + (size_t)r * P.sc_stride;
@@ -343,6 +494,7 @@ static void layer_kernel(sycl::nd_item<1> it, const Ptrs P, float* S, int* SI) {
     wg_bar(it);
     for (int idx = lid; idx < R * 256; idx += WGS)
       HG[(size_t)idx * NWG + wg] = HR[idx];
+    }
   }
   grid_sync(it, ctrl, 5);
 
@@ -352,7 +504,12 @@ static void layer_kernel(sycl::nd_item<1> it, const Ptrs P, float* S, int* SI) {
   const int BPW = BLOCK_TOPK / GW;  // blocks per WG
   const int NCH = BPW / 16;         // chunks of 64 tokens
   {
-    const int r = wg / GW, wi = wg % GW;
+    // first of this WG's VPW consecutive F units (all of one row: GW % VPW == 0). One row (R = 1, GW = 16): every
+    // physical WG takes ONE unit of row 0 instead of 8 WGs taking two (the other 8 would wait on a missing row)
+    const bool f1 = FR_NEW && R == 1 && VPW == 2 && GW == PG;
+    const int fv0 = f1 ? pwg : pwg * VPW;
+    const int nfu = f1 ? 1 : VPW;
+    const int r = fv0 / GW;
     if (r < R) {
       const int len = sycl::min(P.dec_len[r], P.sc_cap);
       const float* SC = SCb + (size_t)r * P.sc_stride;
@@ -589,6 +746,7 @@ static void layer_kernel(sycl::nd_item<1> it, const Ptrs P, float* S, int* SI) {
           }
         }
       }
+    for (int wi = fv0 % GW; wi < fv0 % GW + nfu; ++wi) {  // F unit wi of row r (the body starts with a WG barrier)
     // ---- partial attention over this WG's BPW blocks (+ tail tokens on the row's last WG) ----
     // all token slots first; per 64-token chunk the NEXT chunk's K/V rows are in flight during the
     // current chunk's softmax / PV (online softmax across chunks)

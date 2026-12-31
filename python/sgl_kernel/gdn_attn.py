@@ -292,3 +292,94 @@ def gated_delta_rule_verify(
         token_indx,
         retrieve_parent_token,
     )
+
+
+# Qwen4 GDN prefill chain (one layer, one TP=2 rank): 8 k-heads, 16 v-heads,
+# head dim 128, conv width 4. The fused op covers one sequence of 1..4096
+# tokens per call (the shapes it was verified on); other calls keep the
+# existing split -> conv -> qkv split -> gated_delta_rule -> gated RMSNorm chain.
+QWEN4_GDN_PREFILL_CHAIN_MAX_TOKENS = 4096
+
+
+def qwen4_gdn_prefill_chain_supported(
+    qkvz: torch.Tensor, query_start_loc: torch.Tensor
+) -> bool:
+    """Whether ``qwen4_gdn_prefill_chain`` serves this call. Decided from
+    shapes and device only (no device -> host sync): one sequence
+    (``query_start_loc`` has 2 entries), 1 <= M <= 4096 tokens, contiguous
+    ``qkvz [M, 6144]`` on an XPU device with the op built (Xe2)."""
+    return (
+        hasattr(torch.ops.sgl_kernel, "qwen4_gdn_prefill_chain")
+        and qkvz.is_xpu
+        and qkvz.dim() == 2
+        and qkvz.shape[1] == 6144
+        and 1 <= qkvz.shape[0] <= QWEN4_GDN_PREFILL_CHAIN_MAX_TOKENS
+        and qkvz.is_contiguous()
+        and query_start_loc.numel() == 2
+    )
+
+
+def qwen4_gdn_prefill_chain(
+    qkvz: torch.Tensor,
+    ba: torch.Tensor,
+    conv_weight: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    norm_weight: torch.Tensor,
+    conv_state: torch.Tensor,
+    ssm_state: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    cache_indices: torch.Tensor,
+    has_initial_state: torch.Tensor,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """Fused Qwen4 GDN prefill chain of one layer on one TP=2 rank, from the
+    in_proj outputs to the gated-RMSNorm output fed to out_proj, in one op
+    (one kernel launch for M > 64 tokens).
+
+    Same results as the plain-extend chain: split qkvz/ba, causal conv1d
+    (width 4) + SiLU on q|k|v with history from ``conv_state``, L2 norm of
+    q and k (q also * 1/sqrt(128)), beta = sigmoid(b),
+    g = -exp(A_log) * softplus(a + dt_bias), the chunked gated delta rule with
+    the fp32 state from ``ssm_state``, then
+    y = o * rsqrt(mean(o^2) + eps) * norm_weight * sigmoid(z).
+
+    Args:
+        qkvz: ``[M, 6144]`` bf16, contiguous, rows ``[q 1024 | k 1024 |
+            v 2048 | z 2048]``.
+        ba: ``[M, 32]`` bf16, rows ``[b 16 | a 16]``.
+        conv_weight: ``[4096, 4]`` (or ``[4096, 1, 4]``) bf16.
+        A_log: ``[16]`` fp32. dt_bias: ``[16]`` bf16.
+        norm_weight: ``[128]`` bf16.
+        conv_state: pool ``[pool, 4096, 3]`` bf16, updated in place at
+            ``cache_indices[0]`` (the last 3 conv inputs, oldest first).
+        ssm_state: pool ``[pool, 16, 128, 128]`` fp32, updated in place at
+            ``cache_indices[0]``.
+        query_start_loc: ``[2]`` int32, ``[0, M]``.
+        cache_indices: ``[1]`` int32.
+        has_initial_state: ``[1]`` bool or uint8; False starts from zero
+            conv history and a zero state (the slot is still written).
+        eps: must be 1e-6.
+
+    Returns:
+        y ``[M, 2048]`` bf16.
+
+    Call only when ``qwen4_gdn_prefill_chain_supported`` is True. The op is
+    not CUDA-graph / XPU-graph capture safe (a per-call host epoch is passed to
+    the kernel); it keeps a grow-only workspace (about 60 MB at M = 4096) per
+    device queue.
+    """
+    return torch.ops.sgl_kernel.qwen4_gdn_prefill_chain.default(
+        qkvz,
+        ba,
+        conv_weight,
+        A_log,
+        dt_bias,
+        norm_weight,
+        conv_state,
+        ssm_state,
+        query_start_loc,
+        cache_indices,
+        has_initial_state,
+        eps,
+    )

@@ -128,6 +128,7 @@ suites = {
         TestFile("test_mono_decode_qwen4_rows.py", 60),
         TestFile("test_mono_decode_qwen4_rope.py", 10),
         TestFile("test_gated_delta_rule.py"),
+        TestFile("test_qwen4_gdn_prefill_chain.py"),
     ],
     # Nightly suite: exercises the wheel installed in the intel/sgl-kernel-xpu-dev
     # nightly image. Populate with longer-running or full-shape tests that are

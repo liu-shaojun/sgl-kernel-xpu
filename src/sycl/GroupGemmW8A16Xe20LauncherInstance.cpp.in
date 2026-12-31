@@ -93,7 +93,7 @@ void Xe20MoEGEMMW8A16Launcher(
       scale_is_bf16,
       static_scheduler};
   q.submit([&](sycl::handler& h) {
-    sycl::local_accessor<int32_t, 1> local_mem(sycl::range<1>(1), h);
+    sycl::local_accessor<int32_t, 1> local_mem(sycl::range<1>(2), h);  // 2 slots: double-buffered scheduler tile id (moe_kernel.hpp)
     h.parallel_for<GemmXe20W8A16Name<
       Tile, SGLayout, TensorA, TensorBPacked, TensorD, ElementD>>(
         sycl::nd_range<3>(global * local, local), kernel_props, [=](sycl::nd_item<3> item) {

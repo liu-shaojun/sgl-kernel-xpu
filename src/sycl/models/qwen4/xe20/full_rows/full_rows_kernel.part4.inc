@@ -386,12 +386,13 @@ if (d0 == 0) {
   pp[1] = S[SM + 64 + hh];
 }
 #endif
+    }  // F unit loop
 }
 }
 grid_sync(it, ctrl, 6);
 
 // ================= G: merge partials per row, output gate =================
-{
+for (int wg = pwg; wg < NWG; wg += PG) {
   const int h = wg / 4;
   const int r = lid / 64, dl = lid % 64;
   if (r < R) {
@@ -413,15 +414,21 @@ grid_sync(it, ctrl, 6);
     ATT[r * HS + h * HD + d] = f2bf(attn * gate);
   }
 }
-// o_proj (DPAS): WG rows wg*64 + 16 (sgid / 8) + lane, K split 8 (pairs ks + 8 i, i < 8)
+// o_proj (DPAS): unit rows wg*64 + 16 (sgid / 8) + lane, K split 8 (pairs ks + 8 i, i < 8)
 const int oks = sgid % 8;
-const uint8_t* owr = P.w_o + (size_t)(wg * 64 + (sgid / 8) * 16 + lane) * HS;
-v8u32 owa[4];
+// two-unit H (R <= 4): SG s -> unit s >> 4, tile (s >> 2) & 3, K split 4 (pairs (s & 3) + 4 i, i < 16); its first
+// 4 pairs preloaded across the G -> H hand-off; one mailbox round for both units
+const bool H2 = FR_NEW && NWG == 2 * PG && MLKR_EXP != 32 && (MP <= 4 || MLKR_EXP != 34);
+const int hhu = sgid >> 4, hks = sgid & 3;
+const uint8_t* howr = P.w_o + (size_t)((pwg + PG * hhu) * 64 + ((sgid >> 2) & 3) * 16 + lane) * HS;
+v8u32 howa[4];
 {
   const uint32_t tg = grid_arrive(it, ctrl);
+  if (H2) {
 #pragma unroll
-  for (int q = 0; q < 4; ++q)
-    owa[q] = *reinterpret_cast<const v8u32*>(owr + (size_t)pidx(oks, 8, q) * 32);  // in flight
+    for (int q = 0; q < 4; ++q)
+      howa[q] = *reinterpret_cast<const v8u32*>(howr + (size_t)pidx(hks, 4, q) * 32);
+  }
   grid_wait(it, ctrl, tg, 7);
 }
 
@@ -429,67 +436,141 @@ v8u32 owa[4];
 {
   uint16_t* AK = reinterpret_cast<uint16_t*>(S + S_BIG);
   quant2048_ak<MP, false>(it, ATT, R, S, AK, S_SM + 64, nullptr);
-  {
-    float* PP = S + S_MID + 4096;  // [32][MP][16]
-    typename DT<MP>::C acc = 0.f;
-    gemv_pairs<MP, false>(owr, oks, 8, 8, AK, owa, acc, lane);
-#pragma unroll
-    for (int m = 0; m < MP; ++m)
-      PP[(sgid * MP + m) * 16 + lane] = acc[m];
-    wg_bar(it);
-    for (int idx = lid; idx < R * 64; idx += WGS) {
-      const int r = idx / 64, c = idx % 64, t4 = c / 16, n = c % 16;
-      float t = 0.f;
-#pragma unroll
-      for (int k = 0; k < 8; ++k)
-        t += PP[((t4 * 8 + k) * MP + r) * 16 + n];
-      S[S_MID + r * 64 + c] = t;
-    }
-  }
-  if (lid < NWG * HC && lid / HC < R) {
-    // inject gates of row lid/4, stream lid%4 (sum over the 32 WG partials, fixed order)
+  if (lid < MR * HC && lid / HC < R) {
+    // inject gates of row lid/4, stream lid%4 (sum over the 32 unit partials, fixed order)
     const int r = lid / HC, s = lid % HC;
     float t = 0.f;
     for (int w = 0; w < NWG; ++w)
       t += INJ1[(r * NWG + w) * HC + s];
     S[S_SM + 160 + r * HC + s] = 2.0f * sigm(rbf(t) / (float)HC);
   }
-  wg_bar(it);
-  uint16_t mine = 0;
-  if (lid < 64 * R) {
-    const int r = lid / 64, c = lid % 64;
-    mine = f2bf(((S[S_MID + r * 64 + c] * 256.0f) * S[S_SM + 64 + r]) * P.s_o[wg * 64 + c]);
-  }
-  const float tot = allreduce_rows(it, P, ctrl, 0, tag, mine, R, 101);
-  if (lid < 64 * R) S[S_MID + 1024 + lid] = tot;
-  wg_bar(it);
-  for (int idx = lid; idx < R * 256; idx += WGS) {
-    const int r = idx / 256, s = (idx % 256) / 64, cl = idx % 64, c = wg * 64 + cl;
-    const float hres = bf2f(P.hidden[(size_t)r * HCN + s * HS + c]);
-    RES2[r * HCN + s * HS + c] = f2bf(hres + S[S_MID + 1024 + r * 64 + cl] * S[S_SM + 160 + r * HC + s]);
+  if (H2) {
+    {
+      float* PP = S + S_MID + 4096;  // [32][MP][16]
+      typename DT<MP>::C acc = 0.f;
+      gemv_pairs<MP, false>(howr, hks, 4, 16, AK, howa, acc, lane);
+#pragma unroll
+      for (int m = 0; m < MP; ++m)
+        PP[(sgid * MP + m) * 16 + lane] = acc[m];
+      wg_bar(it);
+      for (int idx = lid; idx < 2 * R * 64; idx += WGS) {
+        const int hu = idx / (R * 64), q = idx - hu * R * 64, r = q / 64, c = q % 64, t4 = c / 16, n = c % 16;
+        float t = 0.f;
+#pragma unroll
+        for (int k = 0; k < 4; ++k)
+          t += PP[((16 * hu + 4 * t4 + k) * MP + r) * 16 + n];
+        S[S_MID + hu * 512 + r * 64 + c] = t;
+      }
+    }
+    wg_bar(it);
+    constexpr int NV = (128 * MP + WGS - 1) / WGS;
+    uint16_t mine[NV];
+#pragma unroll
+    for (int v = 0; v < NV; ++v) {
+      mine[v] = 0;
+      const int e = lid + WGS * v;
+      if (e >= 128 * R) continue;
+      const int hu = e / (64 * R), q = e - hu * 64 * R, r = q / 64, c = q % 64;
+      mine[v] = f2bf(((S[S_MID + hu * 512 + r * 64 + c] * 256.0f) * S[S_SM + 64 + r]) * P.s_o[(pwg + PG * hu) * 64 + c]);
+    }
+    float tot[NV];
+    allreduce_rows_u2v<NV>(it, P, ctrl, 0, tag, mine, tot, R, 101, pwg);
+#pragma unroll
+    for (int v = 0; v < NV; ++v)
+      if (lid + WGS * v < 128 * R) S[S_MID + 1024 + lid + WGS * v] = tot[v];  // [unit][row][64]
+    wg_bar(it);
+    for (int idx = lid; idx < 2 * R * 256; idx += WGS) {
+      const int hu = idx / (R * 256), q = idx - hu * R * 256;
+      const int r = q / 256, s = (q % 256) / 64, cl = q % 64, c = (pwg + PG * hu) * 64 + cl;
+      const float hres = bf2f(P.hidden[(size_t)r * HCN + s * HS + c]);
+      RES2[r * HCN + s * HS + c] = f2bf(hres + S[S_MID + 1024 + hu * 64 * R + r * 64 + cl] * S[S_SM + 160 + r * HC + s]);
+    }
+  } else
+  for (int wg = pwg; wg < NWG; wg += PG) {
+    if (wg != pwg) wg_bar(it);
+    const uint8_t* owr = P.w_o + (size_t)(wg * 64 + (sgid / 8) * 16 + lane) * HS;
+    v8u32 owa[4];
+#pragma unroll
+    for (int q = 0; q < 4; ++q)
+      owa[q] = *reinterpret_cast<const v8u32*>(owr + (size_t)pidx(oks, 8, q) * 32);
+    {
+      float* PP = S + S_MID + 4096;  // [32][MP][16]
+      typename DT<MP>::C acc = 0.f;
+      gemv_pairs<MP, false>(owr, oks, 8, 8, AK, owa, acc, lane);
+#pragma unroll
+      for (int m = 0; m < MP; ++m)
+        PP[(sgid * MP + m) * 16 + lane] = acc[m];
+      wg_bar(it);
+      for (int idx = lid; idx < R * 64; idx += WGS) {
+        const int r = idx / 64, c = idx % 64, t4 = c / 16, n = c % 16;
+        float t = 0.f;
+#pragma unroll
+        for (int k = 0; k < 8; ++k)
+          t += PP[((t4 * 8 + k) * MP + r) * 16 + n];
+        S[S_MID + r * 64 + c] = t;
+      }
+    }
+    wg_bar(it);
+    uint16_t mine = 0;
+    if (lid < 64 * R) {
+      const int r = lid / 64, c = lid % 64;
+      mine = f2bf(((S[S_MID + r * 64 + c] * 256.0f) * S[S_SM + 64 + r]) * P.s_o[wg * 64 + c]);
+    }
+    const float tot = allreduce_rows(it, P, ctrl, 0, tag, mine, R, 101, wg);
+    if (lid < 64 * R) S[S_MID + 1024 + lid] = tot;
+    wg_bar(it);
+    for (int idx = lid; idx < R * 256; idx += WGS) {
+      const int r = idx / 256, s = (idx % 256) / 64, cl = idx % 64, c = wg * 64 + cl;
+      const float hres = bf2f(P.hidden[(size_t)r * HCN + s * HS + c]);
+      RES2[r * HCN + s * HS + c] = f2bf(hres + S[S_MID + 1024 + r * 64 + cl] * S[S_SM + 160 + r * HC + s]);
+    }
   }
 }
 {
   v8u32 wv[8];
   {
     const uint32_t tg = grid_arrive(it, ctrl);
-    hc_down_load_d(it, P.m_down, wv);  // I's DOWN rows in flight during the hand-off
+    if constexpr (HC2D)
+      hc_down_load2_d(it, pwg, P.m_down, wv);
+    else
+      hc_down_load_d(it, pwg, P.m_down, wv);  // the first unit's DOWN rows in flight during the hand-off
     grid_wait(it, ctrl, tg, 8);
   }
 
   // ================= I: mlp HC norm + DOWN =================
-  hc_norm_down_d<MP>(it, R, RES2, P.m_hcn, P.m_inj, S, G2, INJ2, wv);
+  if constexpr (HC2D)
+    hc_down2_d<MP>(it, SI, R, RES2, P.m_hcn, P.m_inj, P.m_down, S, G2, INJ2, wv);
+  else
+  for (int wg = pwg; wg < NWG; wg += PG) {
+    if (wg != pwg) {
+      wg_bar(it);
+      hc_down_load_d(it, wg, P.m_down, wv);
+    }
+    hc_norm_down_d<MP>(it, wg, R, RES2, P.m_hcn, P.m_inj, S, G2, INJ2, wv);
+  }
 }
 v8u32 juw[8];
 {
   const uint32_t tg = grid_arrive(it, ctrl);
-  hc_up_load_d(it, P.m_up, juw);  // J's UP rows in flight during the hand-off
+  if constexpr (HC2)
+    hc_up_load2_d(it, pwg, P.m_up, juw);
+  else
+    hc_up_load_d(it, pwg, P.m_up, juw);  // the first unit's UP rows in flight during the hand-off
   grid_wait(it, ctrl, tg, 9);
 }
 
 // ================= J: mlp HC UP + mix, router / shared-gate partials =====
-{
-  hc_up_d<MP>(it, R, G2, juw, S, MIX2);
+if constexpr (HC2) hc_up2_d<MP, NDS>(it, SI, R, RES2, P.m_hcn, G2, P.m_up, juw, S, MIX2);
+for (int wg = pwg; wg < NWG; wg += PG) {
+  const int xo = HC2 ? (wg == pwg ? 0 : 512) : 0;  // the unit's mixed copy (two-unit UP: both resident)
+  if constexpr (!HC2) {
+    if (wg != pwg) {
+      wg_bar(it);
+      hc_up_load_d(it, wg, P.m_up, juw);
+    }
+    fill_snw(it, wg, R, RES2, P.m_hcn, S);
+    hc_up_d<MP, NDS>(it, wg, R, G2, juw, S, MIX2);
+  }
   sycl::vec<uint16_t, 4> wv8[8], wsg = {0, 0, 0, 0};
 #pragma unroll
   for (int r8 = 0; r8 < 8; ++r8)
@@ -502,7 +583,7 @@ v8u32 juw[8];
       float xm[4];
 #pragma unroll
       for (int j = 0; j < 4; ++j)
-        xm[j] = S[S_MID + 4096 + r * 64 + lane * 4 + j];
+        xm[j] = S[S_MID + 4096 + xo + r * 64 + lane * 4 + j];
 #pragma unroll
       for (int r8 = 0; r8 < 8; ++r8) {
         float acc = 0.f;
@@ -527,10 +608,10 @@ v8u32 juw[8];
   // the shared gate_up rows are L2-prefetched in the hand-off and loaded at their use
   namespace syclex = sycl::ext::oneapi::experimental;
   const uint32_t tg = grid_arrive(it, ctrl);
-  const uint8_t* gr = P.w_sgu + (size_t)(wg * 16 + lane) * HS + sgid * 64;
-#pragma unroll
-  for (int i = 0; i < 1; ++i)
-    syclex::prefetch((void*)(gr + i * 1024), 64, syclex::properties{syclex::prefetch_hint_L2});
+  for (int wg = pwg; wg < NWG; wg += PG) {
+    const uint8_t* gr = P.w_sgu + (size_t)(wg * 16 + lane) * HS + sgid * 64;
+    syclex::prefetch((void*)gr, 64, syclex::properties{syclex::prefetch_hint_L2});
+  }
   grid_wait(it, ctrl, tg, 10);
 }
 
@@ -539,6 +620,18 @@ int* RS = SI;                 // [64 union slots][MR] -> slot k of row r for tha
 int* UL = SI + 512;           // union expert ids (ascending)
 int* SEL = SI + I_MISC + 32;  // [MR][8] expert ids
 {
+  // shared gate_up weights of both units (rows (pwg + PG hu) * 16 + lane, K pairs 2 sgid, +1 = one whole line):
+  // routing-independent, so in flight under the router
+  constexpr bool SGU2 = FR_NEW && NWG == 2 * PG && MLKR_EXP != 31;
+  v8u32 sguw[2][4];
+  if constexpr (SGU2) {
+#pragma unroll
+    for (int hu = 0; hu < 2; ++hu) {
+      const uint8_t* gwr = P.w_sgu + (size_t)((pwg + PG * hu) * 16 + lane) * HS;
+      sguw[hu][0] = *reinterpret_cast<const v8u32*>(gwr + (size_t)pidx(sgid, 32, 0) * 32);
+      sguw[hu][1] = *reinterpret_cast<const v8u32*>(gwr + (size_t)pidx(sgid, 32, 1) * 32);
+    }
+  }
   // router logits per row: two fixed-order halves of 16 WG partials, then their sum (as one-row)
   for (int idx = lid; idx < R * 512; idx += WGS) {
     const int r = idx / 512, rem = idx % 512, ee = rem % NE, hh = rem / NE;
@@ -555,6 +648,58 @@ int* SEL = SI + I_MISC + 32;  // [MR][8] expert ids
     S[S_SM + 72 + lid] = t;
   }
   wg_bar(it);
+  // At MP 8 this path measured ~10 us slower than the WG pass below (register allocation), so MP <= 4 only.
+  constexpr bool TOPK1 = FR_NEW && MLKR_EXP != 41 && MP <= 4;
+  if constexpr (TOPK1) {
+    // SG r sums its own row's two logit halves (no WG pass); the picked value comes from the reduction itself.
+    // A 64-bit (value, index) key reduction here made IGC spill 11.9 KB kernel-wide at MP 8.
+    if (sgid < R) {
+      const int r = sgid;
+      float v[16];
+#pragma unroll
+      for (int j = 0; j < 16; ++j)
+        v[j] = rbf(S[S_BIG + r * 512 + lane * 16 + j] + S[S_BIG + r * 512 + NE + lane * 16 + j]);
+      float mx = v[0];
+#pragma unroll
+      for (int j = 1; j < 16; ++j)
+        mx = sycl::fmax(mx, v[j]);
+      mx = sycl::reduce_over_group(sg, mx, sycl::maximum<float>());
+      float sm = 0.f;
+#pragma unroll
+      for (int j = 0; j < 16; ++j)
+        sm += sycl::exp(v[j] - mx);
+      sm = sycl::reduce_over_group(sg, sm, sycl::plus<float>());
+      int mysel = 0;
+      float myval = 0.f;
+#pragma unroll
+      for (int k = 0; k < TOPK; ++k) {
+        float bv = v[0];
+        int bj = 0;
+#pragma unroll
+        for (int j = 1; j < 16; ++j) {
+          const bool gt = v[j] > bv;
+          bv = gt ? v[j] : bv;
+          bj = gt ? j : bj;
+        }
+        const float m = sycl::reduce_over_group(sg, bv, sycl::maximum<float>());
+        const int cand = bv == m ? lane * 16 + bj : (1 << 30);
+        const int sel = sycl::reduce_over_group(sg, cand, sycl::minimum<int>());
+        if (lane == k) {
+          mysel = sel;
+          myval = m;
+        }
+        if (lane == sel / 16) {
+#pragma unroll
+          for (int j = 0; j < 16; ++j)
+            v[j] = j == sel % 16 ? -INFINITY : v[j];
+        }
+      }
+      if (lane < TOPK) {
+        SEL[r * 8 + lane] = mysel;
+        S[S_SM + 80 + r * 8 + lane] = sycl::exp(myval - mx) / sm;
+      }
+    }
+  } else {
   for (int idx = lid; idx < R * NE; idx += WGS) {
     const int r = idx / NE, e = idx % NE;
     S[S_BIG + 4096 + idx] = rbf(S[S_BIG + r * 512 + e] + S[S_BIG + r * 512 + NE + e]);
@@ -602,6 +747,7 @@ int* SEL = SI + I_MISC + 32;  // [MR][8] expert ids
       S[S_SM + 80 + r * 8 + lane] = sycl::exp(S[S_BIG + 4096 + r * NE + mysel] - mx) / sm;
     }
   }
+  }
   wg_bar(it);
   // expert union (ascending ids), per (union slot, row) the row's slot index
   int flag = 0;
@@ -631,12 +777,13 @@ int* SEL = SI + I_MISC + 32;  // [MR][8] expert ids
     }
     RS[idx] = ks;
   }
+  fprof(it, ctrl, 24);
   // routed w13 rounds of this WG (see below): the first two rounds in flight from here on
-  const int NR = 4 * ((4 * NU - wg + NWG - 1) / NWG);  // rounds of this WG (>= 4: NU >= 8)
+  const int NR = 4 * ((4 * NU - pwg + PG - 1) / PG);  // rounds of this WG (>= 4: NU >= 8 >= PG / 4)
   const int ks13 = sgid % 16;
   auto w13ld = [&](int rd, v8u32(&w)[4]) {
     const int r = sycl::min(rd, NR - 1);
-    const int gr = wg + NWG * (r / 4);  // (union expert gr / 4, 64 columns from 64 (gr % 4)), K quarter r % 4
+    const int gr = pwg + PG * (r / 4);  // (union expert gr / 4, 64 columns from 64 (gr % 4)), K quarter r % 4
     const uint8_t* we = P.w13 + (size_t)UL[gr / 4] * (2 * EI) * HS;
     sycl::uint4 t4[4][2];
     sgl_kernel::stage::xe20::ld_kcols4(
@@ -655,7 +802,31 @@ int* SEL = SI + I_MISC + 32;  // [MR][8] expert ids
   quant2048_ak<MP, true>(it, MIX2, R, S, AKQ, S_SM + 64, AKB);    // ends with a barrier (RS / AKB visible)
 
   // shared expert gate_up (DPAS): the WG's 16 rows wg*16 + lane, K split 32 (pairs sgid, sgid + 32)
-  {
+  if constexpr (SGU2) {  // both units, one reduction phase
+#pragma unroll
+    for (int hu = 0; hu < 2; ++hu) {
+      float* PP = S + S_MID + 512 * MP * hu;  // [32][MP][16]
+      const uint8_t* gwr = P.w_sgu + (size_t)((pwg + PG * hu) * 16 + lane) * HS;
+      typename DT<MP>::C acc = 0.f;
+      gemv_pairs<MP, false>(gwr, sgid, 32, 2, AKQ, sguw[hu], acc, lane);
+#pragma unroll
+      for (int m = 0; m < MP; ++m)
+        PP[(sgid * MP + m) * 16 + lane] = acc[m];
+    }
+    wg_bar(it);
+    if (lid < 32 * R) {
+      const int hu = lid / (16 * R), q = lid - hu * 16 * R, r = q / 16, l = q % 16, wg = pwg + PG * hu;
+      const float* PP = S + S_MID + 512 * MP * hu;
+      float t = 0.f;
+#pragma unroll 8
+      for (int k = 0; k < 32; ++k)
+        t += PP[(k * MP + r) * 16 + l];
+      const float ssu = P.s_sgu[wg * 16 + l];
+      SGU[r * 512 + wg * 16 + l] = f2bf(((t * 256.0f) * S[S_SM + 64 + r]) * ssu);
+    }
+    wg_bar(it);
+  } else
+  for (int wg = pwg; wg < NWG; wg += PG) {
     float* PP = S + S_MID;  // [32][MP][16]
     const uint8_t* gwr = P.w_sgu + (size_t)(wg * 16 + lane) * HS;
     v8u32 gwa[4];
@@ -678,6 +849,7 @@ int* SEL = SI + I_MISC + 32;  // [MR][8] expert ids
     }
     wg_bar(it);
   }
+  fprof(it, ctrl, 25);
   // routed w13 (DPAS, W8A16 bf16) in whole 64-B column lines: group g = gate columns 64 (g % 4) .. +63 of union
   // expert g / 4 and the same up columns; WG w owns the groups w + 32 i (the WGs read whole rows of the experts
   // together); a round is one group x one K quarter: SG (gate | up, K split ks) takes K chunk 16 q + ks of the 4 column
@@ -701,8 +873,42 @@ int* SEL = SI + I_MISC + 32;  // [MR][8] expert ids
         acc[t] = mma_b<MP>(a1, b1, acc[t]);
       }
       if (rd + 2 < NR) w13ld(rd + 2, w);  // two rounds ahead, in flight during the epilogues
-      if (rd % 4 == 3) {
-        const int gr = wg + NWG * (rd / 4);
+      // All 4 tiles reduced in one phase (2 barriers per group instead of 8). Tiles 0-1 go to S_BIG's
+      // AKQ half and tiles 2-3 to S_MID's shared gate_up half: both are dead once shared gate_up is done.
+      constexpr bool W13R4 = FR_NEW && MLKR_EXP != 40;
+      if (W13R4 && rd % 4 == 3) {
+        const int gr = pwg + PG * (rd / 4);
+        const int u = gr / 4;
+        const float sc13 = P.s13[UL[u]];
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+          float* PT = S + (t < 2 ? S_BIG : S_MID) + (t & 1) * (32 * MP * 16);
+#pragma unroll
+          for (int m = 0; m < MP; ++m)
+            PT[(sgid * MP + m) * 16 + lane] = acc[t][m];
+        }
+        wg_bar(it);
+        if (lid < 64 * R) {
+          const int t = lid / (16 * R), q = lid - t * 16 * R, r = q / 16, l = q % 16;
+          const int kr = RS[u * MR + r];
+          if (kr >= 0) {
+            const float* PT = S + (t < 2 ? S_BIG : S_MID) + (t & 1) * (32 * MP * 16);
+            float g = 0.f, up = 0.f;
+#pragma unroll
+            for (int k = 0; k < 16; ++k) {
+              g += PT[(k * MP + r) * 16 + l];
+              up += PT[((16 + k) * MP + r) * 16 + l];
+            }
+            ACT[(r * TOPK + kr) * EI + 64 * (gr % 4) + 16 * t + l] =
+                f2bf(silu(rbf((g * 256.0f) * sc13)) * rbf((up * 256.0f) * sc13));
+          }
+        }
+        wg_bar(it);
+#pragma unroll
+        for (int t = 0; t < 4; ++t)
+          acc[t] = 0.f;
+      } else if (rd % 4 == 3) {
+        const int gr = pwg + PG * (rd / 4);
         const int u = gr / 4;
         const float sc13 = P.s13[UL[u]];
 #pragma unroll
@@ -739,17 +945,8 @@ int* SEL = SI + I_MISC + 32;  // [MR][8] expert ids
     }
   }
 }
-v8u32 w2pre[4];
 {
   const uint32_t tg = grid_arrive(it, ctrl);
-  const int NU = SI[I_MISC + 5];
-  if (sgid <
-      4 * NU) {  // the SG's first w2 task (u = sgid / 4, tile sgid % 4), first half, in flight during the hand-off
-    const uint8_t* we = P.w2 + (size_t)UL[sgid / 4] * HS * EI;
-#pragma unroll
-    for (int q = 0; q < 4; ++q)
-      w2pre[q] = ldB(we, HS, EI, wg * 64 + (sgid % 4) * 16, q * 32);
-  }
   grid_wait(it, ctrl, tg, 11);
 }
 
@@ -759,6 +956,30 @@ v8u32 w2pre[4];
   // routed activations of every (row, slot) as bf16 (kperm), dword pairs: lane l of pair p reads k-blocks 2p, 2p+1
   uint16_t* AKL = reinterpret_cast<uint16_t*>(S + S_BIG);
   constexpr int ZR = MR * TOPK * EI;  // u16 offset of a zero row (rows not routed to the expert)
+  // ACT is written by every WG: 16-B loads, all issued before any SLM store (a load-store pair per element
+  // costs one L3 round trip each, ~19 us at rows 8)
+  constexpr bool ACTV = FR_NEW && MLKR_EXP != 43;
+  if constexpr (ACTV) {
+    constexpr int NAV = (MR * TOPK * EI / 8 + WGS - 1) / WGS;
+    sycl::uint4 av[NAV];
+#pragma unroll
+    for (int v = 0; v < NAV; ++v) {
+      const int e = lid + WGS * v;
+      if (e * 8 < R * TOPK * EI) av[v] = *reinterpret_cast<const sycl::uint4*>(ACT + (size_t)e * 8);
+    }
+#pragma unroll
+    for (int v = 0; v < NAV; ++v) {
+      const int e = lid + WGS * v;
+      if (e * 8 < R * TOPK * EI) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          const int idx = e * 8 + j;
+          const int rk = idx / EI, i = idx % EI, kp = kperm(i), kb = kp / 16, l = kp % 16;
+          AKL[rk * EI + (kb >> 1) * 32 + l * 2 + (kb & 1)] = (uint16_t)(av[v][j >> 1] >> (16 * (j & 1)));
+        }
+      }
+    }
+  } else
   for (int idx = lid; idx < R * TOPK * EI; idx += WGS) {
     const int rk = idx / EI, i = idx % EI, kp = kperm(i), kb = kp / 16, l = kp % 16;
     AKL[rk * EI + (kb >> 1) * 32 + l * 2 + (kb & 1)] = ACT[idx];
@@ -769,11 +990,6 @@ v8u32 w2pre[4];
     const int r = idx / EI, i = idx % EI;
     S[S_MID + r * EI + i] = rbf(silu(bf2f(SGU[r * 512 + i])) * bf2f(SGU[r * 512 + EI + i]));
   }
-  // shared down weights: rows wg*64 + 16 (sgid / 8) + lane, K split 8 (pair sgid % 8), loaded ahead of the w2 stream
-  const int sks = sgid % 8;
-  const uint8_t* swr = P.w_sdn + (size_t)(wg * 64 + (sgid / 8) * 16 + lane) * EI;
-  v8u32 swa[1];
-  swa[0] = *reinterpret_cast<const v8u32*>(swr + (size_t)sks * 32);
   wg_bar(it);
   quant_rows_inplace(it, EI, R, S, S_MID, S_SM + 64);
   uint16_t* A_KS = reinterpret_cast<uint16_t*>(S + S_BIG + 8320);  // [256][MP] f16 (kperm)
@@ -784,69 +1000,291 @@ v8u32 w2pre[4];
       v[r] = r < R ? hbits(S[S_MID + r * EI + lid]) : (uint16_t)0;
     st_ak<MP>(A_KS, kperm(lid), v);
   }
-  // routed w2 (DPAS, W8A16 bf16): tasks (union expert u, own column tile t), j = 4 u + t, SG takes j = sgid + 32 i;
-  // a task = 16 rows x K 256 (8 pairs), streamed as two halves of 4 pairs, the next half in flight
-  {
-    const int nT = (4 * NU - sgid + NSG - 1) / NSG;
-    auto w2ld = [&](int i, int half, v8u32(&w)[4]) {
-      const int j = sgid + NSG * sycl::min(i, nT - 1);
-      const int u = j / 4, t = j % 4;
-      const uint8_t* we = P.w2 + (size_t)UL[u] * HS * EI;
-#pragma unroll
-      for (int q = 0; q < 4; ++q)
-        w[q] = ldB(we, HS, EI, wg * 64 + t * 16, half * 128 + q * 32);
-    };
-    const uint32_t* A32 = reinterpret_cast<const uint32_t*>(AKL);
-    v8u32 wa[4], wb[4];
-#pragma unroll
-    for (int q = 0; q < 4; ++q)
-      wa[q] = w2pre[q];
-    typename DT<MP>::C acc = 0.f;
-    for (int hh = 0; hh < 2 * nT; ++hh) {
-      const int ti = hh >> 1, half = hh & 1;
-      if (hh + 1 < 2 * nT) w2ld((hh + 1) >> 1, (hh + 1) & 1, wb);
-      const int j = sgid + NSG * ti;
-      const int u = j / 4, t = j % 4;
-      int offm[MP];
-#pragma unroll
-      for (int m = 0; m < MP; ++m) {
-        const int km = m < R ? RS[u * MR + m] : -1;
-        offm[m] = (km >= 0 ? (m * TOPK + km) * EI : ZR) / 2 + lane;
-      }
-#pragma unroll
-      for (int q = 0; q < 4; ++q) {
-        const int pp = half * 4 + q;
-        dpas_i8 b0, b1;
-        bb_fp8(wa[q], b0, b1);
-        typename DT<MP>::A a0, a1;
+  if (lid < MR * HC && lid / HC < R) {
+    const int r = lid / HC, s = lid % HC;
+    float t = 0.f;
+    for (int w = 0; w < NWG; ++w)
+      t += INJ2[(r * NWG + w) * HC + s];
+    S[S_SM + 160 + r * HC + s] = 2.0f * sigm(rbf(t) / (float)HC);
+  }
+  wg_bar(it);  // AKL, A_KS, gates visible
+  if constexpr (FR_NEW && NWG == 2 * PG && MLKR_EXP != 30 && (MP <= 4 || MLKR_EXP != 33)) {
+    // both units at once. Routed results [unit][row][slot][64] at S_MID + 4096 unit (S_MID's shared-quant input
+    // is consumed into A_KS above); the reduced row values at S_NW + 1024. Shared down: SG s -> unit s >> 4, tile (s >> 2) & 3, K pairs 2 (s & 3), +1.
+    // Routed down: task j < 2 NU -> (unit j / NU, union expert j % NU), the 64 owned columns over the full
+    // K = 256 in 8 whole-line messages (u8 k32v4: 32 K rows x 64 B, ~420 GB/s vs ~235 for 16-column loads),
+    // two in flight; per (row, slot) results as before, no K-split reduction. One mailbox round for both units.
+    const int shu = sgid >> 4, st = (sgid >> 2) & 3, sk = sgid & 3;
+    const uint8_t* swr = P.w_sdn + (size_t)((pwg + PG * shu) * 64 + st * 16 + lane) * EI;
+    const v8u32 swa0 = *reinterpret_cast<const v8u32*>(swr + (size_t)(2 * sk) * 32);
+    const v8u32 swa1 = *reinterpret_cast<const v8u32*>(swr + (size_t)(2 * sk + 1) * 32);
+    {
+      const uint32_t* A32 = reinterpret_cast<const uint32_t*>(AKL);
+      for (int j = sgid; j < 2 * NU; j += NSG) {
+        const int hu = j >= NU ? 1 : 0, u = j - NU * hu;
+        const int n0 = (pwg + PG * hu) * 64;
+        const uint8_t* we = P.w2 + (size_t)UL[u] * HS * EI;
+        int offm[MP];
 #pragma unroll
         for (int m = 0; m < MP; ++m) {
-          const uint32_t d = A32[offm[m] + pp * 16];
-          a0[m] = (short)(d & 0xffffu);
-          a1[m] = (short)(d >> 16);
+          const int km = m < R ? RS[u * MR + m] : -1;
+          offm[m] = (km >= 0 ? (m * TOPK + km) * EI : ZR) / 2 + lane;
         }
-        acc = mma_b<MP>(a0, b0, acc);
-        acc = mma_b<MP>(a1, b1, acc);
-      }
-      if (half) {
+        typename DT<MP>::C acc[4];
+#pragma unroll
+        for (int t = 0; t < 4; ++t)
+          acc[t] = 0.f;
+        auto step = [&](const sycl::uint4 (&w)[4][2], int pp) {
+          typename DT<MP>::A a0, a1;
+#pragma unroll
+          for (int m = 0; m < MP; ++m) {
+            const uint32_t d = A32[offm[m] + pp * 16];
+            a0[m] = (short)(d & 0xffffu);
+            a1[m] = (short)(d >> 16);
+          }
+#pragma unroll
+          for (int t = 0; t < 4; ++t) {
+            const v8u32 wt(w[t][0][0], w[t][0][1], w[t][0][2], w[t][0][3], w[t][1][0], w[t][1][1], w[t][1][2], w[t][1][3]);
+            dpas_i8 b0, b1;
+            bb_fp8(wt, b0, b1);
+            acc[t] = mma_b<MP>(a0, b0, acc[t]);
+            acc[t] = mma_b<MP>(a1, b1, acc[t]);
+          }
+        };
+        if constexpr (MP <= 4) {  // two messages in flight
+          sycl::uint4 wA[4][2], wB[4][2];
+          sgl_kernel::stage::xe20::ld_kcols4(wA, we, HS, EI, n0, 0);
+#pragma unroll
+          for (int k8 = 0; k8 < 8; k8 += 2) {
+            sgl_kernel::stage::xe20::ld_kcols4(wB, we, HS, EI, n0, 32 * (k8 + 1));
+            step(wA, k8);
+            if (k8 + 2 < 8) sgl_kernel::stage::xe20::ld_kcols4(wA, we, HS, EI, n0, 32 * (k8 + 2));
+            step(wB, k8 + 1);
+          }
+        } else {  // one (registers)
+#pragma unroll
+          for (int k8 = 0; k8 < 8; ++k8) {
+            sycl::uint4 w[4][2];
+            sgl_kernel::stage::xe20::ld_kcols4(w, we, HS, EI, n0, 32 * k8);
+            step(w, k8);
+          }
+        }
 #pragma unroll
         for (int m = 0; m < MP; ++m) {
           if (m < R) {
             const int km = RS[u * MR + m];
-            if (km >= 0) S[S_MID + 2048 + (m * TOPK + km) * 64 + t * 16 + lane] = acc[m];
+            if (km >= 0) {
+#pragma unroll
+              for (int t = 0; t < 4; ++t)
+                S[S_MID + hu * 4096 + (m * TOPK + km) * 64 + t * 16 + lane] = acc[t][m];
+            }
           }
         }
-        acc = 0.f;
-      }
-      if (hh + 1 < 2 * nT) {
-#pragma unroll
-        for (int q = 0; q < 4; ++q)
-          wa[q] = wb[q];
       }
     }
+    {  // shared down (DPAS, W8A8 f16), both units: 4 K-split partials per (unit, tile), fixed order
+      float* PP = S + S_BIG + 12288;  // [32][MP][16]
+      typename DT<MP>::C acc = 0.f;
+      {
+        dpas_i8 b0, b1;
+        bh_fp8(swa0, b0, b1);
+        acc = mma_h<MP>(lda<MP>(A_KS + ((4 * sk) * 16 + lane) * MP), b0, acc);
+        acc = mma_h<MP>(lda<MP>(A_KS + ((4 * sk + 1) * 16 + lane) * MP), b1, acc);
+        bh_fp8(swa1, b0, b1);
+        acc = mma_h<MP>(lda<MP>(A_KS + ((4 * sk + 2) * 16 + lane) * MP), b0, acc);
+        acc = mma_h<MP>(lda<MP>(A_KS + ((4 * sk + 3) * 16 + lane) * MP), b1, acc);
+      }
+#pragma unroll
+      for (int m = 0; m < MP; ++m)
+        PP[(sgid * MP + m) * 16 + lane] = acc[m];
+      wg_bar(it);
+      for (int idx = lid; idx < 2 * R * 64; idx += WGS) {
+        const int hu = idx / (R * 64), q = idx - hu * R * 64, r = q / 64, c = q % 64, t4 = c / 16, n = c % 16;
+        float t = 0.f;
+#pragma unroll
+        for (int k = 0; k < 4; ++k)
+          t += PP[((16 * hu + 4 * t4 + k) * MP + r) * 16 + n];
+        S[S_NW + hu * 512 + r * 64 + c] = t;
+      }
+    }
+    wg_bar(it);
+    constexpr int NV = (128 * MP + WGS - 1) / WGS;
+    uint16_t mine[NV];
+#pragma unroll
+    for (int v = 0; v < NV; ++v) {
+      mine[v] = 0;
+      const int e = lid + WGS * v;
+      if (e >= 128 * R) continue;
+      const int hu = e / (64 * R), q = e - hu * 64 * R, r = q / 64, c = q % 64;
+      const int wgu = pwg + PG * hu;
+      const float wsum = S[S_SM + 144 + r];
+      float routed = 0.f;
+#pragma unroll
+      for (int k = 0; k < TOPK; ++k) {
+        const float wk = S[S_SM + 80 + r * 8 + k] / wsum;
+        const int se = SEL[r * 8 + k];
+        const float d = rbf((S[S_MID + hu * 4096 + (r * TOPK + k) * 64 + c] * 256.0f) * P.s2[se]);
+        routed += wk * d;
+      }
+      routed = rbf(routed);
+      const float sh = rbf(((S[S_NW + hu * 512 + r * 64 + c] * 256.0f) * S[S_SM + 64 + r]) * P.s_sdn[wgu * 64 + c]);
+      const float gt = sigm(S[S_SM + 72 + r]);
+      mine[v] = f2bf(routed + gt * sh);
+    }
+    // the residuals do not depend on the allreduce: loaded before it, their latency hides behind the mailbox wait
+    constexpr bool RESP = FR_NEW && MLKR_EXP == 44;  // measured no gain at rows 8 (the AR wait dominates), off
+    constexpr int NRS = (2 * MR * 256 + WGS - 1) / WGS;
+    uint16_t rres_v[NRS];
+    if constexpr (RESP) {
+#pragma unroll
+      for (int v = 0; v < NRS; ++v) {
+        const int idx = lid + WGS * v;
+        if (idx < 2 * R * 256) {
+          const int hu = idx / (R * 256), q = idx - hu * R * 256;
+          const int r = q / 256, s = (q % 256) / 64, cl = q % 64, c = (pwg + PG * hu) * 64 + cl;
+          rres_v[v] = RES2[r * HCN + s * HS + c];
+        }
+      }
+    }
+    float tot[NV];
+    allreduce_rows_u2v<NV>(it, P, ctrl, 1, tag, mine, tot, R, 102, pwg);
+#pragma unroll
+    for (int v = 0; v < NV; ++v)
+      if (lid + WGS * v < 128 * R) S[S_NW + 1024 + lid + WGS * v] = tot[v];  // [unit][row][64]
+    wg_bar(it);
+#pragma unroll
+    for (int v = 0; v < NRS; ++v) {
+      const int idx = lid + WGS * v;
+      if (idx >= 2 * R * 256) break;
+      const int hu = idx / (R * 256), q = idx - hu * R * 256;
+      const int r = q / 256, s = (q % 256) / 64, cl = q % 64, c = (pwg + PG * hu) * 64 + cl;
+      const float rres = bf2f(RESP ? rres_v[v] : RES2[r * HCN + s * HS + c]);
+      const uint16_t o = f2bf(rres + S[S_NW + 1024 + hu * 64 * R + r * 64 + cl] * S[S_SM + 160 + r * HC + s]);
+      P.out[(size_t)r * HCN + s * HS + c] = o;
+      P.state[(size_t)r * HCN + s * HS + c] = o;
+    }
+  } else {
+  const int sks = sgid % 8;
+  for (int wg = pwg; wg < NWG; wg += PG) {
+    if (wg != pwg) wg_bar(it);
+    // shared down weights: rows wg*64 + 16 (sgid / 8) + lane, K split 8 (pair sgid % 8), loaded ahead of the w2 stream
+    const uint8_t* swr = P.w_sdn + (size_t)(wg * 64 + (sgid / 8) * 16 + lane) * EI;
+    v8u32 swa[1];
+    swa[0] = *reinterpret_cast<const v8u32*>(swr + (size_t)sks * 32);
+    // routed w2 (DPAS, W8A16 bf16): tasks (union expert u, own column tile t), j = 4 u + t, SG takes j = sgid + 32 i;
+    // a task = 16 rows x K 256 (8 pairs), streamed as two halves of 4 pairs, the next half in flight
+    {
+      const int nT = (4 * NU - sgid + NSG - 1) / NSG;
+      auto w2ld = [&](int i, int half, v8u32(&w)[4]) {
+        const int j = sgid + NSG * sycl::min(i, nT - 1);
+        const int u = j / 4, t = j % 4;
+        const uint8_t* we = P.w2 + (size_t)UL[u] * HS * EI;
+#pragma unroll
+        for (int q = 0; q < 4; ++q)
+          w[q] = ldB(we, HS, EI, wg * 64 + t * 16, half * 128 + q * 32);
+      };
+      const uint32_t* A32 = reinterpret_cast<const uint32_t*>(AKL);
+      v8u32 wa[4], wb[4];
+      if (nT > 0) w2ld(0, 0, wa);
+      typename DT<MP>::C acc = 0.f;
+      for (int hh = 0; hh < 2 * nT; ++hh) {
+        const int ti = hh >> 1, half = hh & 1;
+        if (hh + 1 < 2 * nT) w2ld((hh + 1) >> 1, (hh + 1) & 1, wb);
+        const int j = sgid + NSG * ti;
+        const int u = j / 4, t = j % 4;
+        int offm[MP];
+#pragma unroll
+        for (int m = 0; m < MP; ++m) {
+          const int km = m < R ? RS[u * MR + m] : -1;
+          offm[m] = (km >= 0 ? (m * TOPK + km) * EI : ZR) / 2 + lane;
+        }
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+          const int pp = half * 4 + q;
+          dpas_i8 b0, b1;
+          bb_fp8(wa[q], b0, b1);
+          typename DT<MP>::A a0, a1;
+#pragma unroll
+          for (int m = 0; m < MP; ++m) {
+            const uint32_t d = A32[offm[m] + pp * 16];
+            a0[m] = (short)(d & 0xffffu);
+            a1[m] = (short)(d >> 16);
+          }
+          acc = mma_b<MP>(a0, b0, acc);
+          acc = mma_b<MP>(a1, b1, acc);
+        }
+        if (half) {
+#pragma unroll
+          for (int m = 0; m < MP; ++m) {
+            if (m < R) {
+              const int km = RS[u * MR + m];
+              if (km >= 0) S[S_MID + 2048 + (m * TOPK + km) * 64 + t * 16 + lane] = acc[m];
+            }
+          }
+          acc = 0.f;
+        }
+        if (hh + 1 < 2 * nT) {
+#pragma unroll
+          for (int q = 0; q < 4; ++q)
+            wa[q] = wb[q];
+        }
+      }
+    }
+    // shared down (DPAS, W8A8 f16): 4 tiles x K split 8, fixed-order partial sum
+    {
+      float* PP = S + S_BIG + 12288;  // [32][MP][16]
+      typename DT<MP>::C acc = 0.f;
+      {
+        dpas_i8 b0, b1;
+        bh_fp8(swa[0], b0, b1);
+        acc = mma_h<MP>(lda<MP>(A_KS + ((2 * sks) * 16 + lane) * MP), b0, acc);
+        acc = mma_h<MP>(lda<MP>(A_KS + ((2 * sks + 1) * 16 + lane) * MP), b1, acc);
+      }
+#pragma unroll
+      for (int m = 0; m < MP; ++m)
+        PP[(sgid * MP + m) * 16 + lane] = acc[m];
+      wg_bar(it);
+      for (int idx = lid; idx < R * 64; idx += WGS) {
+        const int r = idx / 64, c = idx % 64, t4 = c / 16, n = c % 16;
+        float t = 0.f;
+#pragma unroll
+        for (int k = 0; k < 8; ++k)
+          t += PP[((t4 * 8 + k) * MP + r) * 16 + n];
+        S[S_NW + r * 64 + c] = t;
+      }
+    }
+    wg_bar(it);
+    uint16_t mine = 0;
+    if (lid < 64 * R) {
+      const int r = lid / 64, c = lid % 64;
+      const float wsum = S[S_SM + 144 + r];
+      float routed = 0.f;
+#pragma unroll
+      for (int k = 0; k < TOPK; ++k) {
+        const float wk = S[S_SM + 80 + r * 8 + k] / wsum;
+        const int e = SEL[r * 8 + k];
+        const float d = rbf((S[S_MID + 2048 + (r * TOPK + k) * 64 + c] * 256.0f) * P.s2[e]);
+        routed += wk * d;
+      }
+      routed = rbf(routed);
+      const float sh = rbf(((S[S_NW + r * 64 + c] * 256.0f) * S[S_SM + 64 + r]) * P.s_sdn[wg * 64 + c]);
+      const float gt = sigm(S[S_SM + 72 + r]);
+      mine = f2bf(routed + gt * sh);
+    }
+    const float tot = allreduce_rows(it, P, ctrl, 1, tag, mine, R, 102, wg);
+    if (lid < 64 * R) S[S_MID + 1024 + lid] = tot;
+    wg_bar(it);
+    for (int idx = lid; idx < R * 256; idx += WGS) {
+      const int r = idx / 256, s = (idx % 256) / 64, cl = idx % 64, c = wg * 64 + cl;
+      const float rres = bf2f(RES2[r * HCN + s * HS + c]);
+      const uint16_t o = f2bf(rres + S[S_MID + 1024 + r * 64 + cl] * S[S_SM + 160 + r * HC + s]);
+      P.out[(size_t)r * HCN + s * HS + c] = o;
+      P.state[(size_t)r * HCN + s * HS + c] = o;
+    }
   }
-  // shared down (DPAS, W8A8 f16): 4 tiles x K split 8, fixed-order partial sum
-  wg_bar(it);  // A_KS visible
-  {
-    float* PP = S + S_BIG + 12288;  // [32][MP][16]
-    typename DT<MP>::C acc = 0.f;
+  }  // MP > 4 / PG != 16: one unit at a time
+}
+fprof(it, ctrl, 1);
+}
+
+}  // namespace dlfdm

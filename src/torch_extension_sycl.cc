@@ -105,6 +105,14 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
       "Tensor? injection, Tensor weight, float eps, int hc_count) -> ()");
   m.impl("qwen4_hc_combine_norm", torch::kXPU, &at::native::xpu::qwen4_hc_combine_norm);
 
+#if SYCL_INTEL_TARGET == 20
+  m.def(
+      "qwen4_hc_boundary(Tensor! combined, Tensor! mixed, Tensor! next_inject_logits, Tensor residual, "
+      "Tensor block_output, Tensor inject_logits, Tensor norm_weight, Tensor down_w, Tensor up_w, Tensor? inject_w, "
+      "float eps, int hc_count) -> ()");
+  m.impl("qwen4_hc_boundary", torch::kXPU, &at::native::xpu::qwen4_hc_boundary);
+#endif
+
   m.def(
       "qwen4_ngram_hash(Tensor! output, Tensor contexts, Tensor multipliers, Tensor vocab_sizes, Tensor offsets, "
       "int eos_token_id) -> ()");
@@ -202,6 +210,11 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
    */
   m.def("fast_topk(Tensor score, Tensor lengths, int topk, Tensor? row_starts) -> Tensor");
   m.impl("fast_topk", torch::kXPU, &fast_topk);
+
+#if SYCL_INTEL_TARGET == 20
+  m.def("host_allreduce(Tensor(a!) x, int own_base, int peer_base, int slot_bytes, int seq) -> ()");
+  m.impl("host_allreduce", torch::kXPU, &host_allreduce);
+#endif
 
 #ifdef USE_QSA
   m.def(
@@ -931,6 +944,14 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
       "Tensor! intermediate_states_buffer, Tensor intermediate_state_indices, int cache_steps, "
       "Tensor? token_indx, Tensor? retrieve_parent_token) -> ()");
   m.impl("gated_delta_rule_verify", torch::kXPU, &gated_delta_rule_verify);
+
+#if SYCL_INTEL_TARGET == 20
+  m.def(
+      "qwen4_gdn_prefill_chain(Tensor qkvz, Tensor ba, Tensor conv_weight, Tensor A_log, Tensor dt_bias, "
+      "Tensor norm_weight, Tensor(a!) conv_state, Tensor(b!) ssm_state, Tensor query_start_loc, "
+      "Tensor cache_indices, Tensor has_initial_state, float eps=1e-06) -> Tensor");
+  m.impl("qwen4_gdn_prefill_chain", torch::kXPU, &qwen4_gdn_prefill_chain);
+#endif  // SYCL_INTEL_TARGET == 20
 #endif  // USE_GDN
 
 #if SYCL_INTEL_TARGET == 20 && defined(USE_MONO_DECODE)

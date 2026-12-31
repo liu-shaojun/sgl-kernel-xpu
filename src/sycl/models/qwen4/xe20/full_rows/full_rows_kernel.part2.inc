@@ -59,26 +59,129 @@ hc_up(sycl::nd_item<1>& it, int R, const uint16_t* gin, v8u16 (&a)[8], v8u16 (&b
 // in-kernel TP2 all-reduce of the WG's 64 columns of every row; threads lid < 64*R hold `mine`
 // (row lid/64, column lid%64). Region reg holds MR rows x 2048 words. Returns rank0 + rank1.
 static inline float allreduce_rows(
-    sycl::nd_item<1>& it, const Ptrs& P, uint32_t* ctrl, int reg, uint32_t tag, uint16_t mine, int R, uint32_t code) {
+    sycl::nd_item<1>& it,
+    const Ptrs& P,
+    uint32_t* ctrl,
+    int reg,
+    uint32_t tag,
+    uint16_t mine,
+    int R,
+    uint32_t code,
+    int wg) {
   const int lid = it.get_local_linear_id();
-  const int wg = it.get_group(0);
   float res = 0.f;
   if (lid < 64 * R) {
     const int r = lid / 64, c = lid % 64;
     const int idx = (reg * MR + r) * HS + wg * 64 + c;
+#ifdef SGL_MONO_HOST_MAILBOX
+    sgl_kernel::stage::xe20::host_mbox::store32(&P.mb_peer[idx], ((uint32_t)mine << 16) | tag);
+    auto mb_load = [&]() { return sgl_kernel::stage::xe20::host_mbox::load32(&P.mb_own[idx]); };
+#else
     sys_atomic_u32(P.mb_peer[idx]).store(((uint32_t)mine << 16) | tag);
     sys_atomic_u32 own(P.mb_own[idx]);
-    uint32_t w = own.load();
+    auto mb_load = [&]() { return own.load(); };
+#endif
+    uint32_t w = mb_load();
     uint32_t spins = 0;
     uint64_t t0 = 0;
     while ((w & 0xffffu) != tag) {
       if ((++spins & 255u) == 0 && qwen4_mono::wait_gives_up(ctrl + CTL_FAIL, t0, code)) break;
-      w = own.load();
+      w = mb_load();
     }
     const float o = bf2f(w >> 16), m = bf2f(mine);
     res = rbf(P.rank == 0 ? m + o : o + m);
   }
   return res;
+}
+
+// both units of the WG (units pwg, pwg + PG) in one mailbox round (R <= 4): WI lid < 128 R -> unit
+// hu = lid / (64 R), row, column; one host round trip instead of two
+static inline float allreduce_rows_u2(
+    sycl::nd_item<1>& it,
+    const Ptrs& P,
+    uint32_t* ctrl,
+    int reg,
+    uint32_t tag,
+    uint16_t mine,
+    int R,
+    uint32_t code,
+    int pwg) {
+  const int lid = it.get_local_linear_id();
+  float res = 0.f;
+  if (lid < 128 * R) {
+    const int hu = lid / (64 * R), q = lid - hu * 64 * R, r = q / 64, c = q % 64;
+    const int idx = (reg * MR + r) * HS + (pwg + PG * hu) * 64 + c;
+#ifdef SGL_MONO_HOST_MAILBOX
+    sgl_kernel::stage::xe20::host_mbox::store32(&P.mb_peer[idx], ((uint32_t)mine << 16) | tag);
+    auto mb_load = [&]() { return sgl_kernel::stage::xe20::host_mbox::load32(&P.mb_own[idx]); };
+#else
+    sys_atomic_u32(P.mb_peer[idx]).store(((uint32_t)mine << 16) | tag);
+    sys_atomic_u32 own(P.mb_own[idx]);
+    auto mb_load = [&]() { return own.load(); };
+#endif
+    uint32_t w = mb_load();
+    uint32_t spins = 0;
+    uint64_t t0 = 0;
+    while ((w & 0xffffu) != tag) {
+      if ((++spins & 255u) == 0 && qwen4_mono::wait_gives_up(ctrl + CTL_FAIL, t0, code)) break;
+      w = mb_load();
+    }
+    const float o = bf2f(w >> 16), m = bf2f(mine);
+    res = rbf(P.rank == 0 ? m + o : o + m);
+  }
+  return res;
+}
+
+// allreduce_rows_u2 for any R <= MR: value v of this WI is entry lid + WGS * v of [unit][row][64]; every store is
+// issued before the first poll
+template <int NV>
+static inline void allreduce_rows_u2v(
+    sycl::nd_item<1>& it,
+    const Ptrs& P,
+    uint32_t* ctrl,
+    int reg,
+    uint32_t tag,
+    const uint16_t (&mine)[NV],
+    float (&res)[NV],
+    int R,
+    uint32_t code,
+    int pwg) {
+  const int lid = it.get_local_linear_id();
+  int idx[NV];
+#pragma unroll
+  for (int v = 0; v < NV; ++v) {
+    res[v] = 0.f;
+    const int e = lid + WGS * v;
+    idx[v] = -1;
+    if (e < 128 * R) {
+      const int hu = e / (64 * R), q = e - hu * 64 * R, r = q / 64, c = q % 64;
+      idx[v] = (reg * MR + r) * HS + (pwg + PG * hu) * 64 + c;
+#ifdef SGL_MONO_HOST_MAILBOX
+      sgl_kernel::stage::xe20::host_mbox::store32(&P.mb_peer[idx[v]], ((uint32_t)mine[v] << 16) | tag);
+#else
+      sys_atomic_u32(P.mb_peer[idx[v]]).store(((uint32_t)mine[v] << 16) | tag);
+#endif
+    }
+  }
+#pragma unroll
+  for (int v = 0; v < NV; ++v) {
+    if (idx[v] < 0) continue;
+#ifdef SGL_MONO_HOST_MAILBOX
+    auto mb_load = [&]() { return sgl_kernel::stage::xe20::host_mbox::load32(&P.mb_own[idx[v]]); };
+#else
+    sys_atomic_u32 own(P.mb_own[idx[v]]);
+    auto mb_load = [&]() { return own.load(); };
+#endif
+    uint32_t w = mb_load();
+    uint32_t spins = 0;
+    uint64_t t0 = 0;
+    while ((w & 0xffffu) != tag) {
+      if ((++spins & 255u) == 0 && qwen4_mono::wait_gives_up(ctrl + CTL_FAIL, t0, code)) break;
+      w = mb_load();
+    }
+    const float o = bf2f(w >> 16), m = bf2f(mine[v]);
+    res[v] = rbf(P.rank == 0 ? m + o : o + m);
+  }
 }
 
 using v8u32 = sycl::vec<uint32_t, 8>;
@@ -558,17 +661,163 @@ quant2048_ak(sycl::nd_item<1>& it, const uint16_t* src, int R, float* S, uint16_
 }
 
 // ---------------- HC stages, DPAS (A / I and B / J) ----------------
+// unit wg's own 4 x 64 normed columns of every row -> S[S_NW + r*256 + s*64 + c] (from the per-(row, stream)
+// rstd S[S_SM + 256 + r*4 + s] the DOWN stage left in SLM); the next reader is behind a WG barrier
+static inline void fill_snw(sycl::nd_item<1>& it, int wg, int R, const uint16_t* src, const uint16_t* wn, float* S) {
+  const int lid = it.get_local_linear_id();
+  for (int idx = lid; idx < R * 256; idx += WGS) {
+    const int r = idx / 256, s = (idx % 256) / 64, c = idx % 64;
+    const int k = s * HS + wg * 64 + c;
+    const float rs = S[S_SM + 256 + r * 4 + s];
+    S[S_NW + r * 256 + s * 64 + c] = bf2f(f2bf((bf2f(src[(size_t)r * HCN + k]) * rs) * (1.0f + bf2f(wn[k]))));
+  }
+}
 // DOWN [256][8192] bf16: WG w -> tile tt = w % 16 (rows 16 tt + lane), K half h = w / 16 (streams 2h, 2h+1);
 // SG s takes k-blocks s + 32 i (i < 8) of the half; 32 K-split partials summed in a fixed order in SLM.
-static inline void hc_down_load_d(sycl::nd_item<1>& it, const uint16_t* wdown, v8u32 (&wv)[8]) {
+static inline void hc_down_load_d(sycl::nd_item<1>& it, int wg, const uint16_t* wdown, v8u32 (&wv)[8]) {
   auto sg = it.get_sub_group();
   const int sgid = sg.get_group_linear_id();
   const int lane = sg.get_local_linear_id();
-  const int wg = it.get_group(0);
   const uint16_t* wr = wdown + (size_t)((wg % 16) * 16 + lane) * HCN + (wg / 16) * 4096 + sgid * 16;
 #pragma unroll
   for (int i = 0; i < 8; ++i)
     wv[i] = *reinterpret_cast<const v8u32*>(wr + i * 512);
+}
+// Two-unit DOWN (NWG == 2 PG): WG pwg owns the K slabs of units u = pwg + PG hu (K [256 u, +256)); SG half
+// hu = sgid >> 4, n-tile t = sgid & 15 runs the full 256 outputs over its unit's slab. The WG's two partials are
+// summed into slot pwg of gpart [PG][MR][256] (the UP stage sums the PG slots in a fixed order). bt: the first 8
+// k-blocks of the SG's slab (hc_down_load2_d), the other 8 are loaded after their DPAS.
+static inline void hc_down_load2_d(sycl::nd_item<1>& it, int pwg, const uint16_t* wdown, v8u32 (&wv)[8]) {
+  auto sg = it.get_sub_group();
+  const int sgid = sg.get_group_linear_id();
+  const int lane = sg.get_local_linear_id();
+  const int u = pwg + PG * (sgid >> 4), t = sgid & 15;
+  const uint16_t* wr = wdown + (size_t)(t * 16 + lane) * HCN + u * 256;
+#pragma unroll
+  for (int i = 0; i < 8; ++i)
+    wv[i] = *reinterpret_cast<const v8u32*>(wr + i * 16);
+}
+// SI slots the prologue fills with 0 and the physical WG: the two-unit HC stages read their SLM base and WG from
+// them, so IGC cannot CSE / hoist the A and I (B and J) instances' address arithmetic into kernel-long live
+// ranges (that spilled 3.8 KB (MP 4) / 8.6 KB (MP 8) and slowed the untouched F and L stages)
+constexpr int I_ZERO = 1022, I_PWG = 1023;
+template <int MP>
+static inline void hc_down2_d(
+    sycl::nd_item<1>& it,
+    const int* SI,
+    int R,
+    const uint16_t* src0,
+    const uint16_t* wn0,
+    const uint16_t* winj0,
+    const uint16_t* wdown0,
+    float* S0,
+    float* gpart0,
+    float* injout0,
+    const v8u32 (&wv)[8]) {
+  const int z = SI[I_ZERO];
+  float* S = S0 + z;
+  const uint16_t *src = src0 + z, *wn = wn0 + z, *winj = winj0 + z, *wdown = wdown0 + z;
+  float *gpart = gpart0 + z, *injout = injout0 + z;
+  const int pwg = SI[I_PWG];
+  const int lid = it.get_local_linear_id();
+  auto sg = it.get_sub_group();
+  const int sgid = sg.get_group_linear_id();
+  const int lane = sg.get_local_linear_id();
+  uint16_t* AK2 = reinterpret_cast<uint16_t*>(S + S_BIG);  // [2][256][MP] bf16: the two units' normed slabs
+  float* PP = S + S_BIG + 4096;                            // [32][MP][16]
+  // inject weights: SG 4 hu + s (< 8) takes stream s of unit hu, lane 16 k of the slab
+  v8u16 ia = {0, 0, 0, 0, 0, 0, 0, 0}, ib = ia;
+  if (sgid < 2 * HC) {
+    const int iu = pwg + PG * (sgid / HC);
+    const v8u16* p = reinterpret_cast<const v8u16*>(winj + (size_t)(sgid % HC) * HCN + iu * 256 + lane * 16);
+    ia = p[0];
+    ib = p[1];
+  }
+  const int base = lid * 16;
+#pragma unroll
+  for (int r = 0; r < MP; ++r) {
+    if (r < R) {
+      const v8u16* p = reinterpret_cast<const v8u16*>(src + (size_t)r * HCN + base);
+      const v8u16 a = p[0], b = p[1];
+      float ss = 0.f;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const float x = bf2f(a[i]);
+        ss += x * x;
+      }
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const float x = bf2f(b[i]);
+        ss += x * x;
+      }
+      ss = sycl::reduce_over_group(sg, ss, sycl::plus<float>());
+      if (lane == 0) S[S_SM + r * 32 + sgid] = ss;
+    }
+  }
+  wg_bar(it);
+  if (lid < 4 * R) {
+    const int r = lid / 4, s = lid % 4;
+    float t = 0.f;
+    for (int j = 0; j < 8; ++j)
+      t += S[S_SM + r * 32 + s * 8 + j];
+    S[S_SM + 256 + r * 4 + s] = 1.0f / sycl::sqrt(t / (float)HS + EPS);
+  }
+  wg_bar(it);
+  {  // normed slabs: WI (unit lid / 256, slab k lid % 256), every row
+    const int hu = lid >> 8, kk = lid & 255;
+    const int k = (pwg + PG * hu) * 256 + kk;
+    const int strm = k / HS;
+    const float w1 = 1.0f + bf2f(wn[k]);
+    uint16_t v[MP];
+#pragma unroll
+    for (int r = 0; r < MP; ++r)
+      v[r] = r < R ? f2bf((bf2f(src[(size_t)r * HCN + k]) * S[S_SM + 256 + r * 4 + strm]) * w1) : (uint16_t)0;
+    st_ak<MP>(AK2 + hu * 256 * MP, kk, v);
+  }
+  wg_bar(it);
+  {
+    const int hu = sgid >> 4, t = sgid & 15;
+    const uint16_t* A = AK2 + hu * 256 * MP;
+    typename DT<MP>::C acc = 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+      acc = mma_b<MP>(lda<MP>(A + (i * 16 + lane) * MP), bnat(wv[i]), acc);
+    sycl::group_barrier(sg);  // keeps the second 8 tiles' loads below the first 8 DPAS (16 live tiles spill)
+    v8u32 w2[8];
+    const uint16_t* wr = wdown + (size_t)(t * 16 + lane) * HCN + (pwg + PG * hu) * 256;
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+      w2[i] = *reinterpret_cast<const v8u32*>(wr + (8 + i) * 16);
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+      acc = mma_b<MP>(lda<MP>(A + ((8 + i) * 16 + lane) * MP), bnat(w2[i]), acc);
+#pragma unroll
+    for (int m = 0; m < MP; ++m)
+      PP[(sgid * MP + m) * 16 + lane] = acc[m];
+  }
+  if (sgid < 2 * HC) {
+    const int hu = sgid / HC, s = sgid % HC;
+    const uint16_t* A = AK2 + hu * 256 * MP;
+#pragma unroll
+    for (int r = 0; r < MP; ++r) {
+      if (r < R) {
+        float a2 = 0.f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+          a2 += bf2f(A[(lane * 16 + j) * MP + r]) * bf2f(ia[j]);
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+          a2 += bf2f(A[(lane * 16 + 8 + j) * MP + r]) * bf2f(ib[j]);
+        a2 = sycl::reduce_over_group(sg, a2, sycl::plus<float>());
+        if (lane == 0) injout[(r * NWG + pwg + PG * hu) * HC + s] = a2;
+      }
+    }
+  }
+  wg_bar(it);
+  for (int idx = lid; idx < R * 256; idx += WGS) {
+    const int r = idx / 256, n = idx % 256, t = n / 16, l = n % 16;
+    gpart[(pwg * MR + r) * 256 + n] = PP[(t * MP + r) * 16 + l] + PP[((t + 16) * MP + r) * 16 + l];
+  }
 }
 // grouped gemma RMSNorm (group 2048) of every row's 4 streams; the normed K half -> AK (bf16, natural order);
 // DOWN partial (half h) -> gpart[h][r][256]; inject logit partials -> injout[r][wg][4]; the WG's own 4 x 64
@@ -576,6 +825,7 @@ static inline void hc_down_load_d(sycl::nd_item<1>& it, const uint16_t* wdown, v
 template <int MP>
 static inline void hc_norm_down_d(
     sycl::nd_item<1>& it,
+    int wg,
     int R,
     const uint16_t* src,
     const uint16_t* wn,
@@ -585,7 +835,6 @@ static inline void hc_norm_down_d(
     float* injout,
     v8u32 (&wv)[8]) {
   const int lid = it.get_local_linear_id();
-  const int wg = it.get_group(0);
   auto sg = it.get_sub_group();
   const int sgid = sg.get_group_linear_id();
   const int lane = sg.get_local_linear_id();
@@ -653,12 +902,6 @@ static inline void hc_norm_down_d(
 #pragma unroll
     for (int j = 0; j < 8; ++j)
       st_ak<MP>(AK, kk + j, vv[j]);
-  }
-  for (int idx = lid; idx < R * 256; idx += WGS) {
-    const int r = idx / 256, s = (idx % 256) / 64, c = idx % 64;
-    const int k = s * HS + wg * 64 + c;
-    const float rs = S[S_SM + 256 + r * 4 + s];
-    S[S_NW + r * 256 + s * 64 + c] = bf2f(f2bf((bf2f(src[(size_t)r * HCN + k]) * rs) * (1.0f + bf2f(wn[k]))));
   }
   wg_bar(it);
   // DOWN: 8 k-blocks of this SG
