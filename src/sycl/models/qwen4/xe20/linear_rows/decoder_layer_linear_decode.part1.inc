@@ -67,7 +67,15 @@
 #include "sgl_kernel/stage/xe20/host_mailbox.hpp"
 #include "sgl_kernel/stage/xe20/xmx.hpp"
 
-namespace mlkr {
+// One source, two builds: qwen4_linear_rows_kernel.cpp (MAXR 8, namespace mlkr) and
+// qwen4_linear_rows16_kernel.cpp (MAXR 16, namespace mlkr16, rows 9..16 in two row tiles of TR).
+#ifndef MLKR_MAXR
+#define MLKR_MAXR 8
+#endif
+#ifndef MLKR_NS
+#define MLKR_NS mlkr
+#endif
+namespace MLKR_NS {
 
 constexpr int NWG = 32;  // LOGICAL work units (every partition / partial array is sized by it)
 // PG = physical (resident) work-groups launched. WG g runs the logical units g, g + PG, ... one after
@@ -80,7 +88,9 @@ constexpr int PG = MLKR_PG;
 static_assert(PG >= 9 && PG <= NWG, "WG 0 routes and WGs 1..8 host the shared expert");
 constexpr int WGS = 512;
 constexpr int NSG = WGS / 16;  // 32
-constexpr int MAXR = 8;
+constexpr int MAXR = MLKR_MAXR;
+constexpr int TR = 8;  // row tile = the DPAS M of every stage; MAXR is whole tiles
+static_assert(MAXR % TR == 0, "whole row tiles");
 
 constexpr int H = 2048;    // hidden
 constexpr int HH = H * 4;  // 8192 (4 HC streams)
@@ -146,7 +156,8 @@ constexpr int OFF_RPART = OFF_MIX2 + MAXR * H;        // [32][8][256]
 constexpr int OFF_RW = OFF_RPART + NWG * MAXR * 256;  // [8][64] route weights per union slot
 constexpr int OFF_ACTSH = OFF_RW + MAXR * 64;         // [8][256]
 constexpr int OFF_ACTA = OFF_ACTSH + MAXR * 256;      // [64 u][16 steps][64 dwords] fp16 DPAS-A
-constexpr int OFF_CQK = OFF_ACTA + 64 * 1024;         // [8 kh][8 r][256 ch][4] uint16 staged q/k conv taps
+constexpr int ACT_U = 128 * MAXR;  // dwords of one union slot's routed act A (MAXR / 8 row tiles of 1024)
+constexpr int OFF_CQK = OFF_ACTA + 8 * MAXR * ACT_U;  // [8 kh][MAXR r][256 ch][4] uint16 staged q/k conv taps
 constexpr int OFF_PROF = OFF_CQK + 8 * MAXR * 256 * 2;  // MLKR_PROF: [PG][64] uint64 sub-group clock stamps
 #ifdef MLKR_PROF
 constexpr int SCRATCH_FLOATS = OFF_PROF + PG * 64 * 2;
@@ -155,6 +166,7 @@ constexpr int SCRATCH_FLOATS = OFF_PROF;
 #endif
 
 // ---- SLM (floats) ----
+#if MLKR_MAXR == 8
 constexpr int S_A = 0;             // 8192 dwords: DPAS A operand (8 rows x 2048 x 16 bit)
 constexpr int S_P = 8192;          // 4096: K-split partials [32 sg][8 r][16]
 constexpr int S_M = 12288;         // misc
@@ -179,6 +191,44 @@ constexpr int M_SRC2 = S_P2 + 4096;  // 512: AR source of the WG's second unit
 constexpr int M_DST2 = M_SRC2 + 512; // 512
 constexpr int SLM_FLOATS = M_DST2 + 512;
 static_assert(SLM_FLOATS * 4 <= 80 * 1024, "keep SLM below 80 KB (one 512-WI WG per Xe core, 32 resident)");
+#else
+// 16-row build: both row tiles' A operands at once (tile t at S_A + 8192 t), per-row values for 16 rows.
+// One 512-WI work-group per Xe core, so the work-group may take the core's 128 KB.
+constexpr int S_A = 0;               // 16384: DPAS A operand, 2 tiles x 8 rows x 2048 x 16 bit
+constexpr int S_P = 16384;           // 4096: K-split partials of one tile [32 sg][8 r][16]
+constexpr int S_M = 20480;           // misc
+constexpr int M_RED = S_M + 0;       // 512 [16 r][32]
+constexpr int M_RED2 = S_M + 512;    // 512
+constexpr int M_RS = S_M + 1024;     // 64 rs[r*4+s]
+constexpr int M_SX = S_M + 1088;     // 16 in_proj quant scale
+constexpr int M_SX2 = S_M + 1104;    // 16 out_proj quant scale
+constexpr int M_SXF = S_M + 1120;    // 16 shared gate_up quant scale
+constexpr int M_PW = S_M + 1136;     // 16 routed input pow2 scale (inverse)
+constexpr int M_SHG = S_M + 1152;    // 16 shared gate
+constexpr int M_SXS = S_M + 1168;    // 16 shared down quant scale
+constexpr int M_GATE = S_M + 1184;   // 64
+constexpr int M_MISC = S_M + 1248;   // 32
+constexpr int M_TAG = S_M + 1280;    // 32: row tags [16], then the named words
+constexpr int M_SRC = S_M + 1312;    // 1024
+constexpr int M_DST = S_M + 2336;    // 1024
+constexpr int M_UID = S_M + 3360;    // 128
+constexpr int S_P2 = S_M + 3584;     // 4096: second K-split partial slot (routed gate_up ping-pong)
+constexpr int M_SRC2 = S_P2 + 4096;  // 1024: AR source of the WG's second unit
+constexpr int M_DST2 = M_SRC2 + 1024;  // 1024
+constexpr int M_WTAB = M_DST2 + 1024;  // 2048: [128 union slots][16 r] route weight, F stage only
+constexpr int SLM_FLOATS = M_WTAB + 2048;
+static_assert(SLM_FLOATS * 4 <= 128 * 1024, "the Xe core's SLM (one work-group per core)");
+#endif
+constexpr int S_A_TILE = 8192;  // dwords of one row tile's A operand
+// stage F router (WG 0): per-row top-8 ids / weights after the [MAXR][256] probabilities (S_A) and the router
+// sums ([MAXR][256] at S_P)
+constexpr int F_TOP = MAXR > 8 ? S_A + 4096 : S_P + 2048, F_TW = F_TOP + 8 * MAXR;
+// stage C q/k/v of the two units ([MAXR][128] q, [MAXR][128] k, [MAXR][64] v each): S_P | S_P2 for 8 rows,
+// the (then idle) A operand region for 16
+constexpr int C_QKV0 = MAXR > 8 ? S_A : S_P, C_QKV1 = MAXR > 8 ? S_A + 320 * MAXR : S_P2;
+static_assert(MAXR == 8 || C_QKV1 + 320 * MAXR <= S_A + 2 * S_A_TILE, "stage C q/k/v fit the A region");
+// named words after the row tags
+constexpr int M_GEN = M_TAG + MAXR, M_HEALTH = M_TAG + MAXR + 1, M_GSLOT = M_TAG + MAXR + 2, M_ZERO = M_TAG + MAXR + 3;
 
 struct Params {
   const uint16_t* dt_bias;
@@ -379,6 +429,19 @@ inline void dpas_bf(F8v& acc, UInt4v a, UInt8v b) {
 #endif
 }
 // fp8 chunk (32 K bytes per lane) x A steps (2c, 2c+1)
+// two row tiles against one fp8 B tile: the B conversion once, four DPAS
+inline void dpas_fp8_2(F8v& a0, F8v& a1, UInt4v ae0, UInt4v ao0, UInt4v ae1, UInt4v ao1, UInt8v t) {
+  UInt8v be, bo;
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    be[j] = ph(t[j]);
+    bo[j] = ph(t[j] >> 8);
+  }
+  dpas_hf(a0, ae0, be);
+  dpas_hf(a0, ao0, bo);
+  dpas_hf(a1, ae1, be);
+  dpas_hf(a1, ao1, bo);
+}
 inline void dpas_fp8(F8v& acc, UInt4v ae, UInt4v ao, UInt8v t) {
   UInt8v be, bo;
 #pragma unroll
@@ -400,6 +463,10 @@ inline UInt4v ldag(const uint32_t* gA, int d, int lane) {
 // A-layout dword index of (step d, row r, pair p)
 inline int aidx(int d, int r, int p) {
   return d * 64 + (p + 8 * (r & 1)) * 4 + (r >> 1);
+}
+// ... of any row: row tile r / TR at S_A_TILE dwords per tile (the 16-row build keeps both tiles' A)
+inline int aidx_t(int d, int r, int p) {
+  return (r / TR) * S_A_TILE + aidx(d, r % TR, p);
 }
 
 inline uint64_t mb_word(uint32_t v, uint32_t tag) {
@@ -540,15 +607,18 @@ inline float sg_max(const Ctx& c, float v) {
 
 inline void put_part(LP<float> slm, int sg, int lane, const F8v& acc) {
 #pragma unroll
-  for (int r = 0; r < MAXR; ++r)
+  for (int r = 0; r < TR; ++r)
     slm[S_P + (sg * 8 + r) * 16 + lane] = acc[r];
 }
 inline float get_part(LP<float> slm, int sg, int r, int lane) {
   return slm[S_P + (sg * 8 + r) * 16 + lane];
 }
+inline float get_part_at(LP<float> slm, int base, int sg, int r, int lane) {
+  return slm[base + (sg * 8 + r) * 16 + lane];
+}
 inline void put_part_at(LP<float> slm, int base, int sg, int lane, const F8v& acc) {
 #pragma unroll
-  for (int r = 0; r < MAXR; ++r)
+  for (int r = 0; r < TR; ++r)
     slm[base + (sg * 8 + r) * 16 + lane] = acc[r];
 }
 
@@ -582,8 +652,43 @@ inline void quant_pack_regs(const Ctx& c, int R, const float (&x)[MAXR][4], LP<f
       e = hpack(quant(x[r][0], isc), quant(x[r][2], isc));
       o = hpack(quant(x[r][1], isc), quant(x[r][3], isc));
     }
-    sA[aidx(2 * cc, r, p)] = e;
-    sA[aidx(2 * cc + 1, r, p)] = o;
+    sA[aidx_t(2 * cc, r, p)] = e;
+    sA[aidx_t(2 * cc + 1, r, p)] = o;
+  }
+  bar(c);
+}
+
+// quant_pack_regs of one row tile (rows t0 .. t0 + R - 1 of the step) into that tile's A; scales -> sxo[t0 + r]
+inline void quant_pack_tile(const Ctx& c, int R, const float (&x)[TR][4], LP<float> sxo, int t0) {
+  auto slm = c.slm;
+  LP<uint32_t> sA = reinterpret_cast<LP<uint32_t>>(slm + S_A);
+#pragma unroll
+  for (int r = 0; r < TR; ++r) {
+    float am = sycl::fmax(
+        sycl::fmax(sycl::fabs(x[r][0]), sycl::fabs(x[r][1])), sycl::fmax(sycl::fabs(x[r][2]), sycl::fabs(x[r][3])));
+    am = sg_max(c, am);
+    if (c.lane == 0) slm[M_RED + r * 32 + c.sgid] = am;
+  }
+  bar(c);
+  if (c.lid < TR) {
+    float m = slm[M_RED + c.lid * 32];
+#pragma unroll
+    for (int j = 1; j < NSG; ++j)
+      m = sycl::fmax(m, slm[M_RED + c.lid * 32 + j]);
+    sxo[t0 + c.lid] = sycl::fmax(m, 1e-10f) / FP8MAX;
+  }
+  bar(c);
+  const int cc = c.lid >> 3, p = c.lid & 7;
+#pragma unroll
+  for (int r = 0; r < TR; ++r) {
+    uint32_t e = 0, o = 0;
+    if (r < R) {
+      const float isc = 1.f / sxo[t0 + r];
+      e = hpack(quant(x[r][0], isc), quant(x[r][2], isc));
+      o = hpack(quant(x[r][1], isc), quant(x[r][3], isc));
+    }
+    sA[aidx_t(2 * cc, t0 + r, p)] = e;
+    sA[aidx_t(2 * cc + 1, t0 + r, p)] = o;
   }
   bar(c);
 }
@@ -620,13 +725,18 @@ inline void scaled_pack_regs(const Ctx& c, int R, const float (&x)[MAXR][4], LP<
       e = hpack(x[r][0] * s, x[r][2] * s);
       o = hpack(x[r][1] * s, x[r][3] * s);
     }
-    sA[aidx(2 * cc, r, p)] = e;
-    sA[aidx(2 * cc + 1, r, p)] = o;
+    sA[aidx_t(2 * cc, r, p)] = e;
+    sA[aidx_t(2 * cc + 1, r, p)] = o;
   }
   bar(c);
 }
 
 // in-kernel all-reduce of R rows x the WG's 64 owned columns (src/dst SLM [r*64 + col])
+// mailbox row block of (AR phase, row): row tiles outermost, so rows 0..7 sit where the 8-row build keeps them
+// (the two builds share an instance's mailbox; a word's tag only tells launches of the SAME row apart)
+inline int mb_row(int phase, int r) {
+  return (r / TR) * 2 * TR + phase * TR + r % TR;
+}
 inline void allreduce_rows(
     const Ctx& c,
     const Params& P,
@@ -646,7 +756,7 @@ inline void allreduce_rows(
   size_t idx = 0;
   if (act) {
     tag = sycl::bit_cast<uint32_t>(slm[M_TAG + r]);
-    idx = static_cast<size_t>(phase * MAXR + r) * 1024 + c.g * 32 + w;
+    idx = static_cast<size_t>(mb_row(phase, r)) * 1024 + c.g * 32 + w;
     const uint32_t v = bfbits(src[r * 64 + 2 * w]) | (bfbits(src[r * 64 + 2 * w + 1]) << 16);
 #ifdef SGL_MONO_HOST_MAILBOX
     sgl_kernel::stage::xe20::host_mbox::store64(&P.mb_peer[idx], mb_word(v, tag));
@@ -692,6 +802,60 @@ inline void allreduce_rows(
 template <class PF>
 inline void allreduce_units(
     const Ctx& c, const Params& P, int R, int phase, int nunits, int g0, uint32_t code, PF pf, int pf_lines) {
+  if constexpr (MAXR > TR) {
+    // 16-row build: 2 units x 16 rows x 32 words = 2 words per WI (q = lid + 512 v -> unit q >> 9, row
+    // (q >> 5) & 15, word q & 31); post both, prefetch, then poll both
+    auto slm = c.slm;
+    uint32_t tag[2] = {0u, 0u};
+    size_t idx[2] = {0, 0};
+    bool act[2];
+#pragma unroll
+    for (int v = 0; v < 2; ++v) {
+      const int q = c.lid + WGS * v, h = q >> 9, r = (q >> 5) & 15, w = q & 31;
+      act[v] = r < R && h < nunits;
+      if (act[v]) {
+        const int src = h ? M_SRC2 : M_SRC;
+        tag[v] = sycl::bit_cast<uint32_t>(slm[M_TAG + r]);
+        idx[v] = static_cast<size_t>(mb_row(phase, r)) * 1024 + (g0 + PG * h) * 32 + w;
+        const uint32_t val = bfbits(slm[src + r * 64 + 2 * w]) | (bfbits(slm[src + r * 64 + 2 * w + 1]) << 16);
+#ifdef SGL_MONO_HOST_MAILBOX
+        sgl_kernel::stage::xe20::host_mbox::store64(&P.mb_peer[idx[v]], mb_word(val, tag[v]));
+#else
+        sys_u64(P.mb_peer[idx[v]]).store(mb_word(val, tag[v]));
+#endif
+      }
+    }
+    if (pf_lines > 0) {
+      for (int hh = 0; hh < nunits; ++hh)
+        for (int l = c.lid; l < pf_lines; l += WGS)
+          l2pf(pf(hh, l));
+    }
+    prof_stamp(c, P.scr, 20 + 2 * phase);
+#pragma unroll
+    for (int v = 0; v < 2; ++v) {
+      if (act[v]) {
+        const int q = c.lid + WGS * v, h = q >> 9, r = (q >> 5) & 15, w = q & 31;
+        const int src = h ? M_SRC2 : M_SRC, dst = h ? M_DST2 : M_DST;
+#ifdef SGL_MONO_HOST_MAILBOX
+        auto mb_load = [&]() { return sgl_kernel::stage::xe20::host_mbox::load64(&P.mb_own[idx[v]]); };
+#else
+        auto mb_load = [&]() { return sys_u64(P.mb_own[idx[v]]).load(); };
+#endif
+        uint64_t wv = mb_load();
+        uint32_t spins = 0;
+        uint64_t t0 = 0;
+        while (!mb_match(wv, tag[v])) {
+          if ((++spins & 255u) == 0 && qwen4_mono::wait_gives_up(c.health, t0, code)) break;
+          wv = mb_load();
+        }
+        const uint32_t pv = mb_val(wv);
+        slm[dst + r * 64 + 2 * w] = bf(slm[src + r * 64 + 2 * w] + bflo(pv));
+        slm[dst + r * 64 + 2 * w + 1] = bf(slm[src + r * 64 + 2 * w + 1] + bfhi(pv));
+      }
+    }
+    prof_stamp(c, P.scr, 21 + 2 * phase);
+    bar(c);
+  } else {
   auto slm = c.slm;
   const int h = c.lid >> 8, r = (c.lid >> 5) & 7, w = c.lid & 31;
   const bool act = r < R && h < nunits;
@@ -700,7 +864,7 @@ inline void allreduce_units(
   size_t idx = 0;
   if (act) {
     tag = sycl::bit_cast<uint32_t>(slm[M_TAG + r]);
-    idx = static_cast<size_t>(phase * MAXR + r) * 1024 + (g0 + PG * h) * 32 + w;
+    idx = static_cast<size_t>(mb_row(phase, r)) * 1024 + (g0 + PG * h) * 32 + w;
     const uint32_t v = bfbits(slm[src + r * 64 + 2 * w]) | (bfbits(slm[src + r * 64 + 2 * w + 1]) << 16);
 #ifdef SGL_MONO_HOST_MAILBOX
     sgl_kernel::stage::xe20::host_mbox::store64(&P.mb_peer[idx], mb_word(v, tag));
@@ -733,6 +897,7 @@ inline void allreduce_units(
   }
   prof_stamp(c, P.scr, 21 + 2 * phase);
   bar(c);
+  }
 }
 
 // ---- HC DOWN stage: rms stats of all 4 streams, normed K slab [256g,+256) packed as bf16 A,

@@ -21,6 +21,10 @@
 #include <vector>
 
 #include "host_checks.h"
+#include <algorithm>
+#include <cstdlib>
+#include <string>
+
 #include "linear_rows/mlkr_linear_api.h"
 
 namespace {
@@ -111,14 +115,28 @@ LayerState& layer_state(int64_t handle) {
 int64_t num_ptrs() {
   return (int64_t)mlkr_linear_num_ptrs();
 }
+// Rows 1..8 run the 8-row build, 9..16 the 16-row build (SGL_MLKR16_ROWS=0 limits the op to the 8-row
+// build); both builds keep the same control words, so one instance (sized for the larger) serves both.
+int rows_limit() {
+  static const int limit = [] {
+    const char* e = std::getenv("SGL_MLKR16_ROWS");
+    const bool on = e == nullptr || std::string(e) != "0";
+    return on && mlkr_linear16_resident_wgs() == mlkr_linear_resident_wgs() ? mlkr_linear16_max_rows()
+                                                                            : mlkr_linear_max_rows();
+  }();
+  return limit;
+}
+size_t scratch_bytes() {
+  return std::max(mlkr_linear_scratch_bytes(), mlkr_linear16_scratch_bytes());
+}
 int64_t max_rows() {
-  return (int64_t)mlkr_linear_max_rows();
+  return (int64_t)rows_limit();
 }
 int64_t resident_wgs() {
   return (int64_t)mlkr_linear_resident_wgs();
 }
 int64_t mailbox_bytes() {
-  return (int64_t)mlkr_linear_mailbox_bytes();
+  return (int64_t)std::max(mlkr_linear_mailbox_bytes(), mlkr_linear16_mailbox_bytes());
 }
 
 // init: makes the instance of one decoder layer; the layer's own mailbox pair (this rank's region, the
@@ -128,11 +146,16 @@ int64_t init(int64_t mb_own, int64_t mb_peer, int64_t device_index) {
   TORCH_CHECK(mb_own != 0 && mb_peer != 0, "linear rows: mailbox pointers not set");
   TORCH_CHECK(mb_own != mb_peer, "linear rows: the mailbox pair must be this rank's region and the peer's");
   qwen4_mono::require_resident((int)device_index, "linear rows", mlkr_linear_resident_wgs());
-  TORCH_CHECK(mlkr_linear_num_ptrs() == kWeights + 10, "linear rows: the kernel's pointer count changed");
+  TORCH_CHECK(
+      mlkr_linear_num_ptrs() == kWeights + 10 && mlkr_linear16_num_ptrs() == kWeights + 10,
+      "linear rows: the kernel's pointer count changed");
+  TORCH_CHECK(
+      mlkr_linear16_health_offset_bytes() == mlkr_linear_health_offset_bytes(),
+      "linear rows: the two builds' control words differ");
   LayerState s;
   // zero ONCE: the tag counters and the health word live on the device
   s.scratch = at::zeros(
-      {(int64_t)mlkr_linear_scratch_bytes()},
+      {(int64_t)scratch_bytes()},
       at::TensorOptions().dtype(at::kByte).device(c10::Device(c10::DeviceType::XPU, (c10::DeviceIndex)device_index)));
   s.mb_own = (void*)(uintptr_t)mb_own;
   s.mb_peer = (void*)(uintptr_t)mb_peer;
@@ -184,7 +207,7 @@ void run(const std::vector<at::Tensor>& inputs, at::Tensor& out, int64_t handle)
       hidden.dim() == 2 && hidden.size(1) == 8192 && hidden.scalar_type() == at::kBFloat16 && hidden.is_contiguous(),
       "hidden: expected contiguous bf16 [R, 8192]");
   const int64_t R = hidden.size(0);
-  TORCH_CHECK(R >= 1 && R <= mlkr_linear_max_rows(), "rows ", R, " outside 1..", mlkr_linear_max_rows());
+  TORCH_CHECK(R >= 1 && R <= rows_limit(), "rows ", R, " outside 1..", rows_limit());
   TORCH_CHECK(
       residual.sizes() == hidden.sizes() && residual.scalar_type() == at::kBFloat16 && residual.is_contiguous(),
       "residual: expected contiguous bf16 [R, 8192] (updated in place)");
@@ -211,7 +234,9 @@ void run(const std::vector<at::Tensor>& inputs, at::Tensor& out, int64_t handle)
   p[36] = conv_state.data_ptr();  // conv_state.after: in place
   p[37] = ssm_state.data_ptr();   // ssm_state.after: in place
   sycl::queue& q = c10::xpu::getCurrentXPUStream(dev).queue();
-  const int rc = mlkr_linear_launch(&q, s.scratch.data_ptr(), s.mb_own, s.mb_peer, p, static_cast<int>(R));
+  const int rc = R <= mlkr_linear_max_rows()
+      ? mlkr_linear_launch(&q, s.scratch.data_ptr(), s.mb_own, s.mb_peer, p, static_cast<int>(R))
+      : mlkr_linear16_launch(&q, s.scratch.data_ptr(), s.mb_own, s.mb_peer, p, static_cast<int>(R));
   TORCH_CHECK(rc == 0, "mlkr_linear_launch failed rc=", rc);
 }
 

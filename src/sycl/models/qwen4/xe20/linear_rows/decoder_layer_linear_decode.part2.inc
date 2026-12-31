@@ -189,7 +189,7 @@ constexpr int NDP = PG;  // DOWN partial slots written by hc_down_stage2 (read b
 constexpr int NRP = (NWG == 2 * PG && MLKR_EXP != 15) ? PG : NWG;  // router partial slots (F reads)
 // the WG index re-read from SLM: an opaque value per call site, so the address arithmetic of the A and E
 // instances of the two-unit stages is not CSE'd into kernel-long live ranges (that caused 2.5 KB of spills)
-inline int sgid_g(const Ctx& c) { return sycl::bit_cast<int>(c.slm[M_TAG + 10]); }
+inline int sgid_g(const Ctx& c) { return sycl::bit_cast<int>(c.slm[M_GSLOT]); }
 inline void hc_down_load2(const Ctx& c, const uint16_t* Wd, UInt8v* bt, UInt8v* bt2) {
   const int t = c.sgid & 15, u = c.g + PG * (c.sgid >> 4);
 #pragma unroll
@@ -227,16 +227,19 @@ inline void hc_down_stage2(
     float* pscr,
     int pst) {
   // opaque SLM base: the stage's SLM address constants are not CSE'd / hoisted across the kernel
-  auto slm = c.slm + sycl::bit_cast<int>(c.slm[M_TAG + 11]);
+  auto slm = c.slm + sycl::bit_cast<int>(c.slm[M_ZERO]);
   LP<uint32_t> sA = reinterpret_cast<LP<uint32_t>>(slm + S_A);
   const int g = sgid_g(c), lid = c.lid, lane = c.lane, sgid = c.sgid;
+  // row tiles of TR: each runs the whole stage, reusing the register-resident DOWN tiles bt; R <= TR is one
+  // tile, the same work in the same order as before tiling. M_RS keeps every row (read by hc_up_stage2).
+  auto tile = [&](const int t0, const int Rt) {
 #pragma unroll
-  for (int r = 0; r < MAXR; ++r) {
-    if (r < R) {
+  for (int r = 0; r < TR; ++r) {
+    if (r < Rt) {
       float ss = 0.f;
 #pragma unroll
       for (int i = 0; i < 16; ++i) {
-        const float v = src(r, lid * 16 + i);
+        const float v = src(t0 + r, lid * 16 + i);
         ss = sycl::fma(v, v, ss);
       }
       ss = sg_sum(c, ss);
@@ -247,14 +250,14 @@ inline void hc_down_stage2(
   if (lid < 32) {
     const int r = lid >> 2, s = lid & 3;
     float rs = 0.f;
-    if (r < R) {
+    if (r < Rt) {
       float tot = 0.f;
 #pragma unroll
       for (int j = 0; j < 8; ++j)
         tot += slm[M_RED + r * 32 + s * 8 + j];
       rs = sycl::rsqrt(tot * (1.f / H) + EPS);
     }
-    slm[M_RS + lid] = rs;
+    slm[M_RS + 4 * t0 + lid] = rs;
   }
   bar(c);
   prof_stamp(c, pscr, pst);
@@ -268,10 +271,10 @@ inline void hc_down_stage2(
     const int u = g + PG * hu;
     const int k = 256 * u + 16 * d + 2 * p;
     uint32_t v = 0;
-    if (row < R) {
-      const float rs = slm[M_RS + row * 4 + (u >> 3)];
+    if (row < Rt) {
+      const float rs = slm[M_RS + (t0 + row) * 4 + (u >> 3)];
       const uint32_t wv = *reinterpret_cast<const uint32_t*>(nw + k);
-      v = bpack((src(row, k) * rs) * (1.f + bflo(wv)), (src(row, k + 1) * rs) * (1.f + bfhi(wv)));
+      v = bpack((src(t0 + row, k) * rs) * (1.f + bflo(wv)), (src(t0 + row, k + 1) * rs) * (1.f + bfhi(wv)));
     }
     sA[i] = v;
   }
@@ -282,7 +285,7 @@ inline void hc_down_stage2(
 #pragma unroll
     for (int hu = 0; hu < 2; ++hu) {
       float a[4] = {0.f, 0.f, 0.f, 0.f};
-      if (r < R) {
+      if (r < Rt) {
         float nv[4];
 #pragma unroll
         for (int q = 0; q < 2; ++q) {
@@ -329,20 +332,29 @@ inline void hc_down_stage2(
   }
   prof_stamp(c, pscr, pst + 3);
   bar(c);
-  if (lid < 8 * R) {
-    const int hu = lid / (4 * R), q = lid - hu * 4 * R, r = q >> 2, s2 = q & 3;
+  if (lid < 8 * Rt) {
+    const int hu = lid / (4 * Rt), q = lid - hu * 4 * Rt, r = q >> 2, s2 = q & 3;
     const int b = M_RED2 + hu * 128;
     const float t = slm[b + (4 * r) * 4 + s2] + slm[b + (4 * r + 1) * 4 + s2] + slm[b + (4 * r + 2) * 4 + s2] +
                     slm[b + (4 * r + 3) * 4 + s2];
-    inj_out[((g + PG * hu) * MAXR + r) * 4 + s2] = t;
+    inj_out[((g + PG * hu) * MAXR + t0 + r) * 4 + s2] = t;
   }
   if (sgid < 16) {
 #pragma unroll
-    for (int r = 0; r < MAXR; ++r) {
-      if (r < R) {
+    for (int r = 0; r < TR; ++r) {
+      if (r < Rt) {
         const float v = get_part(slm, sgid, r, lane) + get_part(slm, sgid + 16, r, lane);
-        dp_out[(g * MAXR + r) * 256 + 16 * sgid + lane] = v;
+        dp_out[(g * MAXR + t0 + r) * 256 + 16 * sgid + lane] = v;
       }
+    }
+  }
+  };
+  // tile 0 with constant t0 = 0 (the pre-tiling code for R <= TR); the second tile only exists for MAXR > TR
+  tile(0, MAXR > TR ? sycl::min(R, TR) : R);
+  if constexpr (MAXR > TR) {
+    if (R > TR) {
+      bar(c);
+      tile(TR, R - TR);
     }
   }
 }
@@ -359,17 +371,19 @@ inline void hc_up_stage2(
     const UInt8v* rt,
     float* rpart) {
   // opaque SLM base: the stage's SLM address constants are not CSE'd / hoisted across the kernel
-  auto slm = c.slm + sycl::bit_cast<int>(c.slm[M_TAG + 11]);
+  auto slm = c.slm + sycl::bit_cast<int>(c.slm[M_ZERO]);
   LP<uint32_t> sA = reinterpret_cast<LP<uint32_t>>(slm + S_A);
   const int g = sgid_g(c), lid = c.lid, lane = c.lane, sgid = c.sgid;
+  // row tiles of TR (see hc_down_stage2); the UP tiles bt stay in registers for every tile
+  auto tile = [&](const int t0, const int Rt) {
   {
     const int r = lid >> 6, n0 = 4 * (lid & 63);
     float gv[4] = {0.f, 0.f, 0.f, 0.f};
-    if (r < R) {
+    if (r < Rt) {
       f32x4 v[NDP];
 #pragma unroll
       for (int j = 0; j < NDP; ++j)
-        v[j] = *reinterpret_cast<const f32x4*>(dp_in + (j * MAXR + r) * 256 + n0);
+        v[j] = *reinterpret_cast<const f32x4*>(dp_in + (j * MAXR + t0 + r) * 256 + n0);
       f32x4 a = v[0];
 #pragma unroll
       for (int j = 1; j < NDP; ++j)
@@ -379,8 +393,8 @@ inline void hc_up_stage2(
         gv[i] = bf(silu(bf(a[i]) * 0.25f));
     }
     const int d = n0 >> 4, p = (n0 & 15) >> 1;
-    sA[aidx(d, r, p)] = r < R ? bpack(gv[0], gv[1]) : 0u;
-    sA[aidx(d, r, p + 1)] = r < R ? bpack(gv[2], gv[3]) : 0u;
+    sA[aidx(d, r, p)] = r < Rt ? bpack(gv[0], gv[1]) : 0u;
+    sA[aidx(d, r, p + 1)] = r < Rt ? bpack(gv[2], gv[3]) : 0u;
   }
   UInt8v bt2[8];
   {  // second half of the UP tiles (short live range)
@@ -401,7 +415,7 @@ inline void hc_up_stage2(
     for (int i = 0; i < 8; ++i)
       dpas_bf(acc, lda(sA, 8 + i, lane), bt2[i]);
 #pragma unroll
-    for (int r = 0; r < MAXR; ++r)
+    for (int r = 0; r < TR; ++r)
       slm[S_P + (sgid * 8 + r) * 16 + lane] = sigm(bf(acc[r]));
   }
   bar(c);
@@ -410,26 +424,26 @@ inline void hc_up_stage2(
     const int r = lid >> 6, cc = lid & 63;
     const int col = 64 * (g + PG * hu) + cc;
     float mv = 0.f;
-    if (r < R) {
+    if (r < Rt) {
       float m = 0.f;
 #pragma unroll
       for (int s = 0; s < 4; ++s) {
         const int t = 16 * hu + 4 * s + (cc >> 4);
         const float up = slm[S_P + (t * 8 + r) * 16 + (cc & 15)];
-        const float rs = slm[M_RS + r * 4 + s];
-        const float nv = bf((src(r, s * H + col) * rs) * (1.f + bf2f(nw[s * H + col])));
+        const float rs = slm[M_RS + (t0 + r) * 4 + s];
+        const float nv = bf((src(t0 + r, s * H + col) * rs) * (1.f + bf2f(nw[s * H + col])));
         if (s == 0)
           m = up * nv;
         else
           m += up * nv;
       }
       mv = bf(m * 0.25f);
-      mix_out[r * H + col] = mv;
+      mix_out[(t0 + r) * H + col] = mv;
     }
     if constexpr (ROUTER) {
       LP<uint16_t> sA16 = reinterpret_cast<LP<uint16_t>>(slm + S_A);
       const int kc = 64 * hu + cc;  // router K = the 128 owned columns of both units
-      sA16[aidx(kc >> 4, r, (kc & 15) >> 1) * 2 + (kc & 1)] = static_cast<uint16_t>(r < R ? bfbits(mv) : 0u);
+      sA16[aidx(kc >> 4, r, (kc & 15) >> 1) * 2 + (kc & 1)] = static_cast<uint16_t>(r < Rt ? bfbits(mv) : 0u);
     }
   }
   if constexpr (ROUTER) {
@@ -443,10 +457,19 @@ inline void hc_up_stage2(
     bar(c);
     if (sgid < 16) {
 #pragma unroll
-      for (int r = 0; r < MAXR; ++r)
-        if (r < R)
-          rpart[(g * MAXR + r) * 256 + 16 * t + lane] =
+      for (int r = 0; r < TR; ++r)
+        if (r < Rt)
+          rpart[(g * MAXR + t0 + r) * 256 + 16 * t + lane] =
               get_part(slm, sgid, r, lane) + get_part(slm, sgid + 16, r, lane);
+    }
+  }
+  };
+  // tile 0 with constant t0 = 0 (the pre-tiling code for R <= TR); the second tile only exists for MAXR > TR
+  tile(0, MAXR > TR ? sycl::min(R, TR) : R);
+  if constexpr (MAXR > TR) {
+    if (R > TR) {
+      bar(c);
+      tile(TR, R - TR);
     }
   }
 }
@@ -487,10 +510,10 @@ struct Kernel {
     }
     // ---- prologue: generation, health, per-row tags (one reader, SLM broadcast)
     if (lid == 0) {
-      slm[M_TAG + 8] = sycl::bit_cast<float>(dev_u32(ctl[CTL_GEN]).load());
-      slm[M_TAG + 10] = sycl::bit_cast<float>(g);  // re-read by the two-unit HC stages (defeats cross-stage CSE)
-      slm[M_TAG + 11] = 0.f;                       // opaque zero, ditto
-      slm[M_TAG + 9] = sycl::bit_cast<float>(dev_u32(*c.health).load());
+      slm[M_GEN] = sycl::bit_cast<float>(dev_u32(ctl[CTL_GEN]).load());
+      slm[M_GSLOT] = sycl::bit_cast<float>(g);  // re-read by the two-unit HC stages (defeats cross-stage CSE)
+      slm[M_ZERO] = 0.f;                       // opaque zero, ditto
+      slm[M_HEALTH] = sycl::bit_cast<float>(dev_u32(*c.health).load());
     }
     if (lid < MAXR) {
       const uint32_t lc = dev_u32(ctl[CTL_LAUNCH + lid]).load();
@@ -520,8 +543,8 @@ struct Kernel {
                      : (lid < 256 ? KDIM + kh * HD + (lid - 128) : 2 * KDIM + vh * HD + half * 64 + (lid - 256));
     };
     bar(c);
-    const uint32_t gen = sycl::bit_cast<uint32_t>(slm[M_TAG + 8]);
-    if (sycl::bit_cast<uint32_t>(slm[M_TAG + 9]) != 0u) return;
+    const uint32_t gen = sycl::bit_cast<uint32_t>(slm[M_GEN]);
+    if (sycl::bit_cast<uint32_t>(slm[M_HEALTH]) != 0u) return;
     prof_stamp(c, scr, 0);
 
     // ================= A1: attn HC norm + DOWN partial + inject partials
@@ -667,6 +690,71 @@ struct Kernel {
           float sacc = 0.f;
           for (int r = 0; r < 8; ++r) sacc += acc[r];
           if (sacc == 1234.5f) scr[OFF_QKVZ] = sacc;
+        }
+        prof_stamp(c, scr, 27);
+      } else if constexpr (2 * PG == NWG && MAXR > TR) {
+        // 16-row build: as the PG == 16 stream below, each weight tile feeding both row tiles' A (S_A, S_A +
+        // S_A_TILE) into two accumulators; the B conversion is shared (dpas_fp8_2).
+        LP<uint32_t> sA1 = sA + S_A_TILE;
+        if (sgid < 24) {
+          const int qn0 = 192 * (g + PG * (sgid / 12)) + 16 * (sgid % 12);
+          const float qs = P.qkvz_s[qn0 + lane];
+#pragma unroll
+          for (int i = 0; i < 8; ++i)
+            bt[i] = ldT(P.qkvz_w, H, NQKVZ, 8 * i, qn0);
+#pragma unroll
+          for (int i = 0; i < 8; ++i)
+            tq[i] = ldT(P.qkvz_w, H, NQKVZ, 8 * (8 + i), qn0);
+          F8v acc = 0.f, acc1 = 0.f;
+#pragma unroll
+          for (int gp = 0; gp < 4; ++gp) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+              const int ca = 16 * gp + i;
+              dpas_fp8_2(acc, acc1, lda(sA, 2 * ca, lane), lda(sA, 2 * ca + 1, lane), lda(sA1, 2 * ca, lane),
+                         lda(sA1, 2 * ca + 1, lane), bt[i]);
+            }
+            if (gp < 3) {
+#pragma unroll
+              for (int i = 0; i < 8; ++i)
+                bt[i] = ldT(P.qkvz_w, H, NQKVZ, 8 * (16 * gp + 16 + i), qn0);
+            }
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+              const int ca = 16 * gp + 8 + i;
+              dpas_fp8_2(acc, acc1, lda(sA, 2 * ca, lane), lda(sA, 2 * ca + 1, lane), lda(sA1, 2 * ca, lane),
+                         lda(sA1, 2 * ca + 1, lane), tq[i]);
+            }
+            if (gp < 3) {
+#pragma unroll
+              for (int i = 0; i < 8; ++i)
+                tq[i] = ldT(P.qkvz_w, H, NQKVZ, 8 * (16 * gp + 24 + i), qn0);
+            }
+          }
+#pragma unroll
+          for (int r = 0; r < TR; ++r) {
+            if (r < R) scr[OFF_QKVZ + r * NQKVZ + qn0 + lane] = bf(acc[r] * 256.f * slm[M_SX + r] * qs);
+            if (TR + r < R)
+              scr[OFF_QKVZ + (TR + r) * NQKVZ + qn0 + lane] = bf(acc1[r] * 256.f * slm[M_SX + TR + r] * qs);
+          }
+        } else if (sgid < 26) {
+          const int tt = sgid - 24;
+#pragma unroll
+          for (int uu = 0; uu < 2; ++uu) {
+            const int u = g + PG * uu;
+            const UInt8v b0 = ldT(P.ba_w, H, 32, (64 * u) / 4, 16 * tt);
+            const UInt8v b1 = ldT(P.ba_w, H, 32, (64 * u + 32) / 4, 16 * tt);
+            F8v a0 = 0.f, a1 = 0.f, c0 = 0.f, c1 = 0.f;
+            dpas_fp8_2(a0, c0, lda(sA, 4 * u, lane), lda(sA, 4 * u + 1, lane), lda(sA1, 4 * u, lane),
+                       lda(sA1, 4 * u + 1, lane), b0);
+            dpas_fp8_2(a1, c1, lda(sA, 4 * u + 2, lane), lda(sA, 4 * u + 3, lane), lda(sA1, 4 * u + 2, lane),
+                       lda(sA1, 4 * u + 3, lane), b1);
+#pragma unroll
+            for (int r = 0; r < TR; ++r) {
+              if (r < R) scr[OFF_BAP + (u * MAXR + r) * 32 + 16 * tt + lane] = a0[r] + a1[r];
+              if (TR + r < R) scr[OFF_BAP + (u * MAXR + TR + r) * 32 + 16 * tt + lane] = c0[r] + c1[r];
+            }
+          }
         }
         prof_stamp(c, scr, 27);
       } else if constexpr (2 * PG == NWG) {
@@ -893,7 +981,7 @@ struct Kernel {
         const uint32_t t01 = *reinterpret_cast<const uint32_t*>(P.conv_w + chj * 4);
         const uint32_t t23 = *reinterpret_cast<const uint32_t*>(P.conv_w + chj * 4 + 2);
         const float w0 = bflo(t01), w1 = bfhi(t01), w2 = bflo(t23), w3 = bfhi(t23);
-        LP<float> qS = slm + (hu ? S_P2 : S_P), kS = qS + MAXR * 128, vS = qS + 2 * MAXR * 128;
+        LP<float> qS = slm + (hu ? C_QKV1 : C_QKV0), kS = qS + MAXR * 128, vS = qS + 2 * MAXR * 128;
         const int mred = hu ? M_RED2 : M_RED;
 #pragma unroll
         for (int r = 0; r < MAXR; ++r) {
@@ -930,8 +1018,10 @@ struct Kernel {
       conv_job(lid, cx0, cx1, cx2);
       if (lid < 128) {
         conv_job(512 + lid, cy0, cy1, cy2);
-      } else if (sgid >= 8 && sgid - 8 < 2 * R) {
-        const int hu = (sgid - 8) / R, r = sgid - 8 - hu * R, u = g + PG * hu, vhu = u >> 1;
+      } else if (sgid >= 8) {
+        // SG 8 + i, i < 2R: beta / decay of (unit i / R, row i % R); the 16-row build loops (2R > 24 SGs)
+        auto beta_decay = [&](const int i) {
+        const int hu = i / R, r = i - hu * R, u = g + PG * hu, vhu = u >> 1;
         const float osc = 256.f * slm[M_SX + r];
         const float tb =
             scr[OFF_BAP + (lane * MAXR + r) * 32 + vhu] + scr[OFF_BAP + ((lane + 16) * MAXR + r) * 32 + vhu];
@@ -944,7 +1034,14 @@ struct Kernel {
           const float sp = xa > 20.f ? xa : sycl::log1p(sycl::exp(xa));
           const int mm = hu ? M_GATE : M_MISC;
           slm[mm + r] = beta;
-          slm[mm + 8 + r] = sycl::exp(-sycl::exp(P.A_log[vhu]) * sp);
+          slm[mm + MAXR + r] = sycl::exp(-sycl::exp(P.A_log[vhu]) * sp);
+        }
+        };
+        if constexpr (MAXR > TR) {
+          for (int i = sgid - 8; i < 2 * R; i += NSG - 8)
+            beta_decay(i);
+        } else if (sgid - 8 < 2 * R) {
+          beta_decay(sgid - 8);
         }
       }
       bar(c);
@@ -974,7 +1071,7 @@ struct Kernel {
             if (t < ntask) {  // sub-group uniform
               const int hu = t >= npu ? 1 : 0, tt = t - npu * hu;
               const int r = tt >> 6, v = tt & 63, u = g + PG * hu;
-              LP<float> qS = slm + (hu ? S_P2 : S_P), kS = qS + MAXR * 128, vS = qS + 2 * MAXR * 128;
+              LP<float> qS = slm + (hu ? C_QKV1 : C_QKV0), kS = qS + MAXR * 128, vS = qS + 2 * MAXR * 128;
               const int mred = hu ? M_RED2 : M_RED, mm = hu ? M_GATE : M_MISC;
               float qss = 0.f, kss = 0.f;
 #pragma unroll
@@ -984,7 +1081,7 @@ struct Kernel {
               }
               const float qr = sycl::rsqrt(qss + EPS) * 0.08838834764831845f;
               const float kr = sycl::rsqrt(kss + EPS);
-              const float beta = slm[mm + r], decay = slm[mm + 8 + r];
+              const float beta = slm[mm + r], decay = slm[mm + MAXR + r];
               const float vv = vS[r * 64 + v];
               float kq[8], qq[8];
 #pragma unroll
@@ -1078,7 +1175,7 @@ struct Kernel {
           const float xa = bf(sa * osc * cas) + cdt;
           const float sp = xa > 20.f ? xa : sycl::log1p(sycl::exp(xa));
           slm[M_MISC + r] = beta;
-          slm[M_MISC + 8 + r] = sycl::exp(-sycl::exp(calog) * sp);
+          slm[M_MISC + MAXR + r] = sycl::exp(-sycl::exp(calog) * sp);
         }
       }
       bar(c);
@@ -1118,7 +1215,7 @@ struct Kernel {
               }
               const float qr = sycl::rsqrt(qss + EPS) * 0.08838834764831845f;
               const float kr = sycl::rsqrt(kss + EPS);
-              const float beta = slm[M_MISC + r], decay = slm[M_MISC + 8 + r];
+              const float beta = slm[M_MISC + r], decay = slm[M_MISC + MAXR + r];
               const float vv = vS[r * 64 + v];
               float kq[8], qq[8];
 #pragma unroll
@@ -1188,6 +1285,97 @@ struct Kernel {
       }
     }
     {
+      const int nun = g + PG < NWG ? 2 : 1;
+      if constexpr (MAXR > TR) {
+        // 16-row build: per row tile, gated rmsnorm + quant into the tile's A; then the register-resident
+        // out_proj tiles feed both tiles (dpas_fp8_2), partials of tile 1 at S_P2
+        const float nw[4] = {bflo(dn01), bfhi(dn01), bflo(dn23), bfhi(dn23)};
+        auto dtile = [&](const int t0, const int Rt) {
+          float x[TR][4];
+          float cvr[TR][4];
+#pragma unroll
+          for (int r = 0; r < TR; ++r) {
+            float ss = 0.f;
+            if (r < Rt) {
+              const f32x4 cv = *reinterpret_cast<const f32x4*>(scr + OFF_CORE + (t0 + r) * H + lid * 4);
+#pragma unroll
+              for (int i = 0; i < 4; ++i) {
+                cvr[r][i] = cv[i];
+                ss = sycl::fma(cv[i], cv[i], ss);
+              }
+            } else {
+#pragma unroll
+              for (int i = 0; i < 4; ++i)
+                cvr[r][i] = 0.f;
+            }
+            ss = sg_sum(c, ss);
+            if (lane == 0) slm[M_RED + r * 32 + sgid] = ss;
+          }
+          bar(c);
+#pragma unroll
+          for (int r = 0; r < TR; ++r) {
+            if (r < Rt) {
+              const float tot = slm[M_RED + r * 32 + (sgid & ~1)] + slm[M_RED + r * 32 + (sgid | 1)];
+              const float rs = sycl::rsqrt(tot * (1.f / HD) + EPS);
+              const f32x4 zv =
+                  *reinterpret_cast<const f32x4*>(scr + OFF_QKVZ + (t0 + r) * NQKVZ + CONVD + lid * 4);
+#pragma unroll
+              for (int i = 0; i < 4; ++i)
+                x[r][i] = bf((cvr[r][i] * rs * nw[i]) * sigm(zv[i]));
+            } else {
+#pragma unroll
+              for (int i = 0; i < 4; ++i)
+                x[r][i] = 0.f;
+            }
+          }
+          bar(c);
+          quant_pack_tile(c, Rt, x, slm + M_SX2, t0);
+        };
+        dtile(0, sycl::min(R, TR));
+        dtile(TR, R - TR);  // the 16-row build runs 9..16 rows
+        LP<uint32_t> sA1 = sA + S_A_TILE;
+        F8v acc = 0.f, acc1 = 0.f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          const int ca = 16 * oks + i;
+          dpas_fp8_2(acc, acc1, lda(sA, 2 * ca, lane), lda(sA, 2 * ca + 1, lane), lda(sA1, 2 * ca, lane),
+                     lda(sA1, 2 * ca + 1, lane), bt[i]);
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          const int ca = 16 * oks + 8 + i;
+          dpas_fp8_2(acc, acc1, lda(sA, 2 * ca, lane), lda(sA, 2 * ca + 1, lane), lda(sA1, 2 * ca, lane),
+                     lda(sA1, 2 * ca + 1, lane), dbt2[i]);
+        }
+        put_part(slm, sgid, lane, acc);
+        put_part_at(slm, S_P2, sgid, lane, acc1);
+        bar(c);
+        if (sgid < 4 * nun) {  // (unit rh, n-tile t): sum of the 4 K-slice partials, both row tiles
+          const int rh = sgid >> 2, t = sgid & 3;
+          const float dsc = P.out_s[64 * (g + PG * rh) + 16 * t + lane];
+          const int src = rh ? M_SRC2 : M_SRC;
+#pragma unroll
+          for (int r = 0; r < TR; ++r) {
+            float v = get_part(slm, 16 * rh + t, r, lane);
+            float v1 = get_part_at(slm, S_P2, 16 * rh + t, r, lane);
+#pragma unroll
+            for (int k = 1; k < 4; ++k) {
+              v += get_part(slm, 16 * rh + 4 * k + t, r, lane);
+              v1 += get_part_at(slm, S_P2, 16 * rh + 4 * k + t, r, lane);
+            }
+            slm[src + r * 64 + 16 * t + lane] = bf(v * 256.f * slm[M_SX2 + r] * dsc);
+            slm[src + (TR + r) * 64 + 16 * t + lane] = bf(v1 * 256.f * slm[M_SX2 + TR + r] * dsc);
+          }
+        }
+        bar(c);
+        allreduce_units(
+            c, P, R, 0, nun, g, 101,
+            [&](int hu, int l) {
+              return reinterpret_cast<const uint8_t*>(P.mhc_down + 256 * (g + PG * hu)) +
+                     static_cast<size_t>(l >> 3) * (HH * 2) + (l & 7) * 64;
+            },
+            256 * 8);
+      } else {
       float x[MAXR][4];
       float cvr[MAXR][4];
 #pragma unroll
@@ -1228,7 +1416,6 @@ struct Kernel {
       bar(c);
       quant_pack_regs(c, R, x, slm + M_SX2);  // the A pack does not depend on the unit: once
       static_assert(NWG <= 2 * PG, "at most 2 units per WG (one AR round)");
-      const int nun = g + PG < NWG ? 2 : 1;
       {
         F8v acc = 0.f;
 #pragma unroll
@@ -1266,6 +1453,7 @@ struct Kernel {
                    static_cast<size_t>(l >> 3) * (HH * 2) + (l & 7) * 64;
           },
           MLKR_EXP == 12 ? 0 : 256 * 8);
+      }
 
       // ================= E1: attn HC combine (owned cols) -> res1
       if (lid < 4 * R) {

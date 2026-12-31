@@ -5,8 +5,8 @@ const uint32_t rtag = (gen + 1u) & 0x1FFFFu;
 uint32_t* route = ctl + CTL_ROUTE;
 LP<int> uidS = reinterpret_cast<LP<int>>(slm + M_UID);
 if (g == 0) {
-  {
-    const int r = lid >> 6, e4 = 4 * (lid & 63);
+  auto rsum = [&](const int r) {
+    const int e4 = 4 * (lid & 63);
     if (r < R) {
       f32x4 v[NRP];
 #pragma unroll
@@ -20,11 +20,13 @@ if (g == 0) {
       for (int i = 0; i < 4; ++i)
         slm[S_P + r * 256 + e4 + i] = bf(a[i]);
     }
-  }
+  };
+  rsum(lid >> 6);
+  if constexpr (MAXR > TR) rsum(TR + (lid >> 6));
   bar(c);
-  LP<float> probS = slm + S_A;                                 // [8][256] softmax probabilities
-  LP<int> topS = reinterpret_cast<LP<int>>(slm + S_P + 2048);  // [8][8] ids
-  LP<float> twS = slm + S_P + 2112;                            // [8][8] renormalized weights
+  LP<float> probS = slm + S_A;                                 // [MAXR][256] softmax probabilities
+  LP<int> topS = reinterpret_cast<LP<int>>(slm + F_TOP);       // [MAXR][8] ids
+  LP<float> twS = slm + F_TW;                                  // [MAXR][8] renormalized weights
   if (sgid < R) {
     const int r = sgid;
     uint32_t keys[16];
@@ -91,7 +93,7 @@ if (g == 0) {
   // per-row ids / weights for the consumers (they match ids themselves)
   if (lid < 8 * R) {
     scr[OFF_RW + lid] = sycl::bit_cast<float>(topS[lid]);
-    scr[OFF_RW + 64 + lid] = twS[lid];
+    scr[OFF_RW + 8 * MAXR + lid] = twS[lid];
   }
   bar(c);
   int base = 0, U = 0;
@@ -106,7 +108,8 @@ if (g == 0) {
   sycl::group_barrier(it.get_group());
   sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::device);
   if (lid < U)
-    dev_u32(route[lid]).store((rtag << 15) | (static_cast<uint32_t>(U) << 8) | static_cast<uint32_t>(uidS[lid]));
+    dev_u32(route[lid]).store((rtag << 15) | (static_cast<uint32_t>(MAXR > TR ? U - 1 : U) << 8) |
+                              static_cast<uint32_t>(uidS[lid]));
 }
 // every WG: mixed2 rows, shared gate, quant pack for the shared expert
 float xm[MAXR][4];
@@ -140,6 +143,40 @@ if (lid < MAXR) {
     a += slm[M_RED2 + lid * 32 + j];
   slm[M_SHG + lid] = sigm(a);
 }
+if (has_sh && MAXR > TR) {  // 16-row build: both row tiles against the shared gate_up tiles
+  quant_pack_regs(c, R, xm, slm + M_SXF);
+  LP<uint32_t> sA1 = sA + S_A_TILE;
+  F8v acc = 0.f, acc1 = 0.f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const int ca = 8 * fks + i;
+    dpas_fp8_2(acc, acc1, lda(sA, 2 * ca, lane), lda(sA, 2 * ca + 1, lane), lda(sA1, 2 * ca, lane),
+               lda(sA1, 2 * ca + 1, lane), bt[i]);
+  }
+  put_part(slm, sgid, lane, acc);
+  put_part_at(slm, S_P2, sgid, lane, acc1);
+  bar(c);
+  if (sgid < 2) {
+    const int ng = 32 * shp + 16 * sgid + lane;
+    const float sgs = P.sgu_s[ng], sus = P.sgu_s[256 + ng];
+#pragma unroll
+    for (int r = 0; r < MAXR; ++r) {
+      if (r < R) {
+        const int base = r < TR ? S_P : S_P2, rr = r % TR;
+        float gs = 0.f, us = 0.f;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+          gs += get_part_at(slm, base, sgid + 4 * k, rr, lane);
+          us += get_part_at(slm, base, sgid + 2 + 4 * k, rr, lane);
+        }
+        const float sxf = slm[M_SXF + r];
+        const float gv = bf(gs * 256.f * sxf * sgs), uv = bf(us * 256.f * sxf * sus);
+        scr[OFF_ACTSH + r * 256 + ng] = bf(silu(gv) * uv);
+      }
+    }
+  }
+  bar(c);
+} else
 if (has_sh) {
   quant_pack_regs(c, R, xm, slm + M_SXF);
   F8v acc = 0.f;
@@ -176,16 +213,17 @@ if (g != 0 && sgid == 0) {
   uint32_t spins = 0;
   uint64_t t0 = 0;
   int Uw = 0;
-  uint32_t w[4];
+  constexpr int NRW = MAXR > TR ? 8 : 4;  // route words per lane: the union has <= 8 * MAXR experts
+  uint32_t w[NRW];
   while (true) {
 #pragma unroll
-    for (int q = 0; q < 4; ++q)
+    for (int q = 0; q < NRW; ++q)
       w[q] = uc_poll(route + lane + 16 * q);
     const uint32_t w0 = sycl::group_broadcast(c.sg, w[0], 0);
     bool ok = (w0 >> 15) == rtag;
-    Uw = static_cast<int>((w0 >> 8) & 127u);
+    Uw = static_cast<int>((w0 >> 8) & 127u) + (MAXR > TR ? 1 : 0);
 #pragma unroll
-    for (int q = 0; q < 4; ++q) {
+    for (int q = 0; q < NRW; ++q) {
       const int idx = lane + 16 * q;
       if (idx < Uw && (w[q] >> 15) != rtag) ok = false;
     }
@@ -196,7 +234,7 @@ if (g != 0 && sgid == 0) {
     }
   }
 #pragma unroll
-  for (int q = 0; q < 4; ++q) {
+  for (int q = 0; q < NRW; ++q) {
     const int idx = lane + 16 * q;
     if (idx < Uw) uidS[idx] = static_cast<int>(w[q] & 255u);
   }
@@ -204,21 +242,29 @@ if (g != 0 && sgid == 0) {
 }
 prof_stamp(c, scr, 25);
 scaled_pack_regs(c, R, xm, slm + M_PW);  // its barriers publish uidS / U (route wait done)
-if (lid < 128)
+if constexpr (MAXR > TR) {
+  if (lid < 16 * MAXR) slm[M_SRC + lid] = scr[OFF_RW + lid];
+} else if (lid < 128)
   slm[M_SRC + lid] = scr[OFF_RW + lid];  // per-row top ids (bits) / weights, published before the route words
 bar(c);
 const int U = sycl::bit_cast<int>(slm[M_MISC + 4]);
-{  // route-weight table wtab[u][r] (0 where row r did not pick union expert u)
-  const int u = lid >> 3, r = lid & 7;
+// route-weight table wtab[u][r] (0 where row r did not pick union expert u)
+auto wtab_entry = [&](const int u, const int r) {
   float w = 0.f;
   if (u < U && r < R) {
     const int id = uidS[u];
 #pragma unroll
     for (int k = 0; k < TOPK; ++k)
-      w = sycl::bit_cast<int>(slm[M_SRC + r * 8 + k]) == id ? slm[M_SRC + 64 + r * 8 + k] : w;
+      w = sycl::bit_cast<int>(slm[M_SRC + r * 8 + k]) == id ? slm[M_SRC + 8 * MAXR + r * 8 + k] : w;
   }
-  slm[M_WTAB + lid] = w;
-}
+  slm[M_WTAB + u * MAXR + r] = w;
+};
+if constexpr (MAXR > TR) {
+#pragma unroll
+  for (int j = 0; j < 4; ++j)  // 128 slots x 16 rows
+    wtab_entry((lid + WGS * j) >> 4, (lid + WGS * j) & 15);
+} else
+  wtab_entry(lid >> 3, lid & 7);
 bar(c);
 // routed gate_up tasks: task i = (union slot i/4, line l = i%4): the gate columns [64l, +64) and the up
 // columns [256 + 64l, +64) of the Layout-B expert = whole 64-B lines of every K row, read by whole-line 2D loads
@@ -246,10 +292,12 @@ bar(c);
       const int id = uidS[u];
       const uint8_t* we = P.w13 + static_cast<size_t>(id) * 512 * H;
       const int n0 = 256 * cg + 64 * l;
-      F8v acc[4];
+      F8v acc[4], acc1[4];  // acc1: row tile 1 (16-row build only)
 #pragma unroll
-      for (int t = 0; t < 4; ++t)
+      for (int t = 0; t < 4; ++t) {
         acc[t] = 0.f;
+        acc1[t] = 0.f;
+      }
       if (valid) {
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
@@ -257,28 +305,39 @@ bar(c);
           sgl_kernel::stage::xe20::ld_kcols4(w, we, 512, H, n0, 256 * ks8 + 32 * k);
           const int ca = 8 * ks8 + k;
           const UInt4v ae = lda(sA, 2 * ca, lane), ao = lda(sA, 2 * ca + 1, lane);
+          if constexpr (MAXR > TR) {
+            const UInt4v ae1 = lda(sA + S_A_TILE, 2 * ca, lane), ao1 = lda(sA + S_A_TILE, 2 * ca + 1, lane);
 #pragma unroll
-          for (int t = 0; t < 4; ++t) {
-            const UInt8v b{w[t][0][0], w[t][0][1], w[t][0][2], w[t][0][3], w[t][1][0], w[t][1][1], w[t][1][2], w[t][1][3]};
-            dpas_fp8(acc[t], ae, ao, b);
+            for (int t = 0; t < 4; ++t) {
+              const UInt8v b{w[t][0][0], w[t][0][1], w[t][0][2], w[t][0][3], w[t][1][0], w[t][1][1], w[t][1][2], w[t][1][3]};
+              dpas_fp8_2(acc[t], acc1[t], ae, ao, ae1, ao1, b);
+            }
+          } else {
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+              const UInt8v b{w[t][0][0], w[t][0][1], w[t][0][2], w[t][0][3], w[t][1][0], w[t][1][1], w[t][1][2], w[t][1][3]};
+              dpas_fp8(acc[t], ae, ao, b);
+            }
           }
         }
       }
+      // passes over the row tiles x the two column-tile pairs (one row tile in the 8-row build)
 #pragma unroll
-      for (int pass = 0; pass < 2; ++pass) {
+      for (int pt = 0; pt < 2 * (MAXR / TR); ++pt) {
+        const int pass = pt & 1, rt = pt >> 1;
         bar(c);
 #pragma unroll
         for (int tt = 0; tt < 2; ++tt) {
           const int base = pslot(2 * sgid + tt);
 #pragma unroll
-          for (int r = 0; r < MAXR; ++r)
-            slm[base + r * 16 + lane] = acc[2 * pass + tt][r];
+          for (int r = 0; r < TR; ++r)
+            slm[base + r * 16 + lane] = (rt ? acc1 : acc)[2 * pass + tt][r];
         }
         bar(c);
         {  // epilogue: SG = (task half eh, column tile h of the pass, row r), lane = column
-          const int eh = sgid >> 4, h = (sgid >> 3) & 1, r = sgid & 7;
+          const int eh = sgid >> 4, h = (sgid >> 3) & 1, r = sgid & 7, rg = TR * rt + r;
           const int ie = i0 + PG * eh;
-          if (ie < 4 * U && r < R) {
+          if (ie < 4 * U && rg < R) {
             const int ue = ie >> 2, le = ie & 3;
             const int p = 2 * le + pass;
             const int o = 16 * h + lane;
@@ -289,15 +348,16 @@ bar(c);
               gs += slm[pslot(2 * (16 * eh + 2 * k) + h) + r * 16 + lane];
               us += slm[pslot(2 * (16 * eh + 2 * k + 1) + h) + r * 16 + lane];
             }
-            const float ip = slm[M_PW + r] * P.w13_s[uidS[ue]] * 256.f;
+            const float ip = slm[M_PW + rg] * P.w13_s[uidS[ue]] * 256.f;
             const float gv = bf(gs * ip), uv = bf(us * ip);
-            const float a = bf(silu(gv) * uv) * slm[M_WTAB + ue * 8 + r];
-            acta16[(static_cast<size_t>(ue) * 1024 + aidx(2 * p + e, r, pp)) * 2 + hh] = static_cast<uint16_t>(hbits(a));
+            const float a = bf(silu(gv) * uv) * slm[M_WTAB + ue * MAXR + rg];
+            acta16[(static_cast<size_t>(ue) * ACT_U + 1024 * rt + aidx(2 * p + e, r, pp)) * 2 + hh] =
+                static_cast<uint16_t>(hbits(a));
           } else if (ie < 4 * U) {
             const int ue = ie >> 2, p = 2 * (ie & 3) + pass;
             const int o = 16 * h + lane;
             const int e = o & 1, hh = (o >> 1) & 1, pp = o >> 2;
-            acta16[(static_cast<size_t>(ue) * 1024 + aidx(2 * p + e, r, pp)) * 2 + hh] = 0;
+            acta16[(static_cast<size_t>(ue) * ACT_U + 1024 * rt + aidx(2 * p + e, r, pp)) * 2 + hh] = 0;
           }
         }
       }
@@ -383,8 +443,8 @@ grid_wait(c, tg, 9, scr);
 // ================= F3: shared down + routed down (owned 64 cols, all union experts) + AR #2 + ffn combine
 {
   // shared act quant -> fp8-perm A pack (K = 256); does not depend on the unit: once
-  {
-    const int r = lid >> 6, q4 = lid & 63;
+  auto shq = [&](const int r) {
+    const int q4 = lid & 63;
     float xv[4] = {0.f, 0.f, 0.f, 0.f};
     if (r < R) {
       const f32x4 v = *reinterpret_cast<const f32x4*>(scr + OFF_ACTSH + r * 256 + 4 * q4);
@@ -397,27 +457,40 @@ grid_wait(c, tg, 9, scr);
     am = sg_max(c, am);
     if (lane == 0) slm[M_RED + sgid] = am;
     bar(c);
+    const int rl = r % TR;  // the row within its tile (WI groups of 64 per row)
     const float m = sycl::fmax(
-        sycl::fmax(slm[M_RED + 4 * r], slm[M_RED + 4 * r + 1]),
-        sycl::fmax(slm[M_RED + 4 * r + 2], slm[M_RED + 4 * r + 3]));
+        sycl::fmax(slm[M_RED + 4 * rl], slm[M_RED + 4 * rl + 1]),
+        sycl::fmax(slm[M_RED + 4 * rl + 2], slm[M_RED + 4 * rl + 3]));
     const float sxs = sycl::fmax(m, 1e-10f) / FP8MAX;
     if ((lid & 63) == 0) slm[M_SXS + r] = sxs;
     const float isc = 1.f / sxs;
     const int cc = q4 >> 3, p = q4 & 7;
-    sA[aidx(2 * cc, r, p)] = r < R ? hpack(quant(xv[0], isc), quant(xv[2], isc)) : 0u;
-    sA[aidx(2 * cc + 1, r, p)] = r < R ? hpack(quant(xv[1], isc), quant(xv[3], isc)) : 0u;
+    sA[aidx_t(2 * cc, r, p)] = r < R ? hpack(quant(xv[0], isc), quant(xv[2], isc)) : 0u;
+    sA[aidx_t(2 * cc + 1, r, p)] = r < R ? hpack(quant(xv[1], isc), quant(xv[3], isc)) : 0u;
     bar(c);
-  }
+  };
+  shq(lid >> 6);
+  if constexpr (MAXR > TR) shq(TR + (lid >> 6));
   prof_stamp(c, scr, 47);
   if (shown) {  // gated shared-expert term of both units, staged in M_SRC / M_SRC2 (the reducers add it)
-    F8v accsh = 0.f;
+    F8v accsh = 0.f, accsh1 = 0.f;
 #pragma unroll
-    for (int i = 0; i < 8; ++i)
-      dpas_fp8(accsh, lda(sA, 2 * i, lane), lda(sA, 2 * i + 1, lane), bt[i]);
+    for (int i = 0; i < 8; ++i) {
+      if constexpr (MAXR > TR)
+        dpas_fp8_2(accsh, accsh1, lda(sA, 2 * i, lane), lda(sA, 2 * i + 1, lane), lda(sA + S_A_TILE, 2 * i, lane),
+                   lda(sA + S_A_TILE, 2 * i + 1, lane), bt[i]);
+      else
+        dpas_fp8(accsh, lda(sA, 2 * i, lane), lda(sA, 2 * i + 1, lane), bt[i]);
+    }
     const int o = (sgid < 4 ? M_SRC : M_SRC2) + 16 * (sgid & 3) + lane;
 #pragma unroll
-    for (int r = 0; r < MAXR; ++r)
+    for (int r = 0; r < TR; ++r)
       slm[o + r * 64] = slm[M_SHG + r] * bf(accsh[r] * 256.f * slm[M_SXS + r] * fsds);
+    if constexpr (MAXR > TR) {
+#pragma unroll
+      for (int r = 0; r < TR; ++r)
+        slm[o + (TR + r) * 64] = slm[M_SHG + TR + r] * bf(accsh1[r] * 256.f * slm[M_SXS + TR + r] * fsds);
+    }
   }
   const int nun = g + PG < NWG ? 2 : 1;
   // routed down, both units at once: SG half hu = sgid >> 4 -> unit g + PG*hu; within it, K quarter kq = sgid & 3
@@ -428,70 +501,120 @@ grid_wait(c, tg, 9, scr);
   {
     const int hu = sgid >> 4, kq = sgid & 3, eg = (sgid >> 2) & 3;
     const int u = g + PG * hu;
-    F8v da[4];
+    F8v da[4], da1[4];  // da1: row tile 1 (16-row build only)
 #pragma unroll
-    for (int t = 0; t < 4; ++t)
+    for (int t = 0; t < 4; ++t) {
       da[t] = 0.f;
+      da1[t] = 0.f;
+    }
     const uint32_t* acta = reinterpret_cast<const uint32_t*>(scr + OFF_ACTA);
 #pragma unroll 1
     for (int e = hu < nun ? eg : U; e < U; e += 4) {
       const int id = uidS[e];
       const uint8_t* wb = P.w2 + static_cast<size_t>(id) * H * EI;
       const float s2 = P.w2_s[id] * 256.f;
-      const uint32_t* ga = acta + static_cast<size_t>(e) * 1024;
-      F8v a[4];
+      const uint32_t* ga = acta + static_cast<size_t>(e) * ACT_U;
+      F8v a[4], a1[4];
 #pragma unroll
-      for (int t = 0; t < 4; ++t)
+      for (int t = 0; t < 4; ++t) {
         a[t] = 0.f;
+        a1[t] = 0.f;
+      }
 #pragma unroll
       for (int k = 0; k < 2; ++k) {
         sycl::uint4 w[4][2];
         sgl_kernel::stage::xe20::ld_kcols4(w, wb, H, EI, 64 * u, 64 * kq + 32 * k);
         const int ci = 2 * kq + k;  // K chunk (32) of the 256
         const UInt4v ae = ldag(ga, 2 * ci, lane), ao = ldag(ga, 2 * ci + 1, lane);
+        if constexpr (MAXR > TR) {
+          const UInt4v ae1 = ldag(ga + 1024, 2 * ci, lane), ao1 = ldag(ga + 1024, 2 * ci + 1, lane);
 #pragma unroll
-        for (int t = 0; t < 4; ++t) {
-          const UInt8v b{w[t][0][0], w[t][0][1], w[t][0][2], w[t][0][3], w[t][1][0], w[t][1][1], w[t][1][2], w[t][1][3]};
-          dpas_fp8(a[t], ae, ao, b);
+          for (int t = 0; t < 4; ++t) {
+            const UInt8v b{w[t][0][0], w[t][0][1], w[t][0][2], w[t][0][3], w[t][1][0], w[t][1][1], w[t][1][2], w[t][1][3]};
+            dpas_fp8_2(a[t], a1[t], ae, ao, ae1, ao1, b);
+          }
+        } else {
+#pragma unroll
+          for (int t = 0; t < 4; ++t) {
+            const UInt8v b{w[t][0][0], w[t][0][1], w[t][0][2], w[t][0][3], w[t][1][0], w[t][1][1], w[t][1][2], w[t][1][3]};
+            dpas_fp8(a[t], ae, ao, b);
+          }
         }
       }
 #pragma unroll
       for (int t = 0; t < 4; ++t)
 #pragma unroll
-        for (int r = 0; r < MAXR; ++r)
+        for (int r = 0; r < TR; ++r) {
           da[t][r] = sycl::fma(a[t][r], s2, da[t][r]);
+          if constexpr (MAXR > TR) da1[t][r] = sycl::fma(a1[t][r], s2, da1[t][r]);
+        }
     }
     prof_stamp(c, scr, 45);
     // reduce: partials [row][slot][16] over S_P|S_P2 (8192 floats), slot = sgid*NT + tile-in-pass; rows >= R
     // all go to dummy row R (min, no predicates). R <= 2: all 4 tiles in one pass, else 2 passes of 2 tiles.
     // (unit, tile, row) triples are summed (16 partials each) by separate SGs and added to the staged
     // shared-expert term in M_SRC / M_SRC2.
-    const int NT = R <= 2 ? 4 : 2, NS = NSG * NT;
-    auto paddr = [&](int sl, int r) {
-      const int a = (sycl::min(r, R) * NS + sl) * 16;
-      return a < 4096 ? S_P + a : S_P2 + (a - 4096);
-    };
+    if constexpr (MAXR > TR) {
+      // 16-row build: the 8-row reduce (2 passes of 2 tiles) once per row tile; tile rt's rows t0 + r
+      constexpr int NT = 2, NS = NSG * NT;
 #pragma unroll
-    for (int pass = 0; pass < 2; ++pass) {
-      if (pass * NT >= 4) break;
-      if (pass) bar(c);  // pass 0's reads are done
+      for (int rt = 0; rt < 2; ++rt) {
+        const int t0 = TR * rt, Rt = rt ? R - TR : sycl::min(R, TR);
+        auto paddr = [&](int sl, int r) {
+          const int a = (sycl::min(r, Rt) * NS + sl) * 16;
+          return a < 4096 ? S_P + a : S_P2 + (a - 4096);
+        };
 #pragma unroll
-      for (int t = 0; t < 4; ++t)
-        if (t / NT == pass) {
+        for (int pass = 0; pass < 2; ++pass) {
+          bar(c);  // the previous pass's (or tile's) reads are done
 #pragma unroll
-          for (int r = 0; r < MAXR; ++r)
-            slm[paddr(sgid * NT + t % NT, r) + lane] = da[t][r];
-        }
-      bar(c);
-      if (sgid < nun * NT * R) {
-        const int rh = sgid / (NT * R), rem = sgid - rh * (NT * R);
-        const int ti = rem / R, r = rem - ti * R, t = pass * NT + ti;
-        float v = 0.f;
+          for (int t = 0; t < 4; ++t)
+            if (t / NT == pass) {
+#pragma unroll
+              for (int r = 0; r < TR; ++r)
+                slm[paddr(sgid * NT + t % NT, r) + lane] = (rt ? da1 : da)[t][r];
+            }
+          bar(c);
+          if (sgid < nun * NT * Rt) {
+            const int rh = sgid / (NT * Rt), rem = sgid - rh * (NT * Rt);
+            const int ti = rem / Rt, r = rem - ti * Rt, t = pass * NT + ti;
+            float v = 0.f;
 #pragma unroll 4
-        for (int j = 0; j < 16; ++j)
-          v += slm[paddr((16 * rh + j) * NT + ti, r) + lane];
-        const int o = (rh ? M_SRC2 : M_SRC) + r * 64 + 16 * t + lane;
-        slm[o] = bf(bf(v) + slm[o]);
+            for (int j = 0; j < 16; ++j)
+              v += slm[paddr((16 * rh + j) * NT + ti, r) + lane];
+            const int o = (rh ? M_SRC2 : M_SRC) + (t0 + r) * 64 + 16 * t + lane;
+            slm[o] = bf(bf(v) + slm[o]);
+          }
+        }
+      }
+    } else {
+    const int NT = R <= 2 ? 4 : 2, NS = NSG * NT;
+      auto paddr = [&](int sl, int r) {
+        const int a = (sycl::min(r, R) * NS + sl) * 16;
+        return a < 4096 ? S_P + a : S_P2 + (a - 4096);
+      };
+  #pragma unroll
+      for (int pass = 0; pass < 2; ++pass) {
+        if (pass * NT >= 4) break;
+        if (pass) bar(c);  // pass 0's reads are done
+  #pragma unroll
+        for (int t = 0; t < 4; ++t)
+          if (t / NT == pass) {
+  #pragma unroll
+            for (int r = 0; r < MAXR; ++r)
+              slm[paddr(sgid * NT + t % NT, r) + lane] = da[t][r];
+          }
+        bar(c);
+        if (sgid < nun * NT * R) {
+          const int rh = sgid / (NT * R), rem = sgid - rh * (NT * R);
+          const int ti = rem / R, r = rem - ti * R, t = pass * NT + ti;
+          float v = 0.f;
+  #pragma unroll 4
+          for (int j = 0; j < 16; ++j)
+            v += slm[paddr((16 * rh + j) * NT + ti, r) + lane];
+          const int o = (rh ? M_SRC2 : M_SRC) + r * 64 + 16 * t + lane;
+          slm[o] = bf(bf(v) + slm[o]);
+        }
       }
     }
   }
@@ -596,42 +719,45 @@ inline void launch(sycl::queue& q, const Instance& inst, void* const* d) {
   });
 }
 
-}  // namespace mlkr
+}  // namespace MLKR_NS
 
 // ============================================================================
 // C entry points (see mlkr_linear_api.h; no process-wide state)
 // ============================================================================
+#ifndef MLKR_CNAME
+#define MLKR_CNAME(name) mlkr_linear_##name
+#endif
 extern "C" {
 
-MLKR_API int mlkr_linear_num_ptrs(void) {
-  return mlkr::I_STATE_IDX + 1 + 4;
+MLKR_API int MLKR_CNAME(num_ptrs)(void) {
+  return MLKR_NS::I_STATE_IDX + 1 + 4;
 }
-MLKR_API int mlkr_linear_max_rows(void) {
-  return mlkr::MAXR;
+MLKR_API int MLKR_CNAME(max_rows)(void) {
+  return MLKR_NS::MAXR;
 }
-MLKR_API int mlkr_linear_resident_wgs(void) {
-  return mlkr::PG;
+MLKR_API int MLKR_CNAME(resident_wgs)(void) {
+  return MLKR_NS::PG;
 }
-MLKR_API size_t mlkr_linear_scratch_bytes(void) {
-  return sizeof(float) * static_cast<size_t>(mlkr::SCRATCH_FLOATS);
+MLKR_API size_t MLKR_CNAME(scratch_bytes)(void) {
+  return sizeof(float) * static_cast<size_t>(MLKR_NS::SCRATCH_FLOATS);
 }
-MLKR_API size_t mlkr_linear_mailbox_bytes(void) {
-  return mlkr::MAILBOX_BYTES;
+MLKR_API size_t MLKR_CNAME(mailbox_bytes)(void) {
+  return MLKR_NS::MAILBOX_BYTES;
 }
-MLKR_API size_t mlkr_linear_health_offset_bytes(void) {
-  return sizeof(uint32_t) * static_cast<size_t>(mlkr::CTL_HEALTH);
+MLKR_API size_t MLKR_CNAME(health_offset_bytes)(void) {
+  return sizeof(uint32_t) * static_cast<size_t>(MLKR_NS::CTL_HEALTH);
 }
 
 MLKR_API int
-mlkr_linear_launch(void* queue, void* scratch, void* mailbox_own, void* mailbox_peer, void* const* ptrs, int rows) {
+MLKR_CNAME(launch)(void* queue, void* scratch, void* mailbox_own, void* mailbox_peer, void* const* ptrs, int rows) {
   if (!queue || !scratch || !mailbox_own || !mailbox_peer || !ptrs) return -1;
-  if (rows < 1 || rows > mlkr::MAXR) return -2;
-  mlkr::Instance inst;
+  if (rows < 1 || rows > MLKR_NS::MAXR) return -2;
+  MLKR_NS::Instance inst;
   inst.scr = static_cast<float*>(scratch);
   inst.mb_own = static_cast<uint64_t*>(mailbox_own);
   inst.mb_peer = static_cast<uint64_t*>(mailbox_peer);
   inst.R = rows;
-  mlkr::launch(*static_cast<sycl::queue*>(queue), inst, ptrs);
+  MLKR_NS::launch(*static_cast<sycl::queue*>(queue), inst, ptrs);
   return 0;
 }
 

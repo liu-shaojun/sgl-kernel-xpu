@@ -52,6 +52,18 @@ MLKR_API size_t mlkr_linear_health_offset_bytes(void);  // uint32 sticky health 
 MLKR_API int
 mlkr_linear_launch(void* queue, void* scratch, void* mailbox_own, void* mailbox_peer, void* const* ptrs, int rows);
 
+// The same entry points of the 9..16-row build (library sgl-ops-sycl-qwen4_linear_rows16_kernel); its
+// control words and all-reduce protocol are the 1..8-row build's, so an instance (scratch and mailbox of
+// the larger size of the two) may be launched by either build.
+MLKR_API int mlkr_linear16_num_ptrs(void);
+MLKR_API int mlkr_linear16_max_rows(void);  // 16
+MLKR_API int mlkr_linear16_resident_wgs(void);
+MLKR_API size_t mlkr_linear16_scratch_bytes(void);
+MLKR_API size_t mlkr_linear16_mailbox_bytes(void);
+MLKR_API size_t mlkr_linear16_health_offset_bytes(void);
+MLKR_API int
+mlkr_linear16_launch(void* queue, void* scratch, void* mailbox_own, void* mailbox_peer, void* const* ptrs, int rows);
+
 #ifdef __cplusplus
 }
 #endif
