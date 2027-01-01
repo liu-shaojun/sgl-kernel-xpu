@@ -314,7 +314,9 @@ static void layer_kernel(sycl::nd_item<1> it, const Ptrs P, float* S, int* SI) {
   // ================= D: per-row head prep, KV store, indexer ring / compress =====
   for (int wg = pwg; wg < 4 * R; wg += PG) {  // WG-uniform trip count
     if (wg != pwg) wg_bar(it);
-    const int r = wg / 4, role = wg % 4;
+    // role rotated by the WG's iteration (wg / PG): every WG takes each role in turn (a fixed role per WG left the
+    // compression role's WGs last); a bijection on (row, role) since PG % 4 == 0
+    const int r = wg / 4, role = (wg + wg / PG) % 4;
     const float xsc = XSC[r];
     const int64_t p0 = pos_of(r, 0), p1 = pos_of(r, 1), p2 = pos_of(r, 2);
     auto posax = [&](int ax) -> int64_t { return ax == 0 ? p0 : (ax == 1 ? p1 : p2); };
@@ -449,47 +451,55 @@ static void layer_kernel(sycl::nd_item<1> it, const Ptrs P, float* S, int* SI) {
     if (wg != pwg) wg_bar(it);  // the previous unit's HG copy read HR
     for (int idx = lid; idx < R * 256; idx += WGS)
       HR[idx] = 0;
+    // the unit's (row, block) items, flattened over the rows so every row's loads are in flight together (a row's
+    // slice is short at short contexts): row r's blocks [b0_r, +cnt_r) are items [SI[r], SI[r] + cnt_r), b0_r at
+    // SI[MR + r], the item count at SI[2 MR] (SI[0 .. 2 MR] is free until F)
+    if (lid <= R) {
+      int st = 0, b0 = 0;
+      for (int q = 0; q <= lid && q < R; ++q) {
+        const int len = sycl::min(P.dec_len[q], P.sc_cap);
+        const int bpw = (len + NWG - 1) / NWG;
+        b0 = wg * bpw;
+        if (q < lid) st += sycl::max(0, sycl::min(len, b0 + bpw) - b0);
+      }
+      SI[lid == R ? 2 * MR : lid] = st;
+      if (lid < R) SI[MR + lid] = b0;
+    }
     wg_bar(it);
-    for (int r = 0; r < R; ++r) {
-      const int len = sycl::min(P.dec_len[r], P.sc_cap);
-      float* SC = SCb + (size_t)r * P.sc_stride;
-      float qv[IH][8];
+    const int T = SI[2 * MR];
+    for (int jj = sgid; jj < T; jj += 8 * NSG) {
+      v8u16 kv[8];
+      int ir[8], ib[8];
 #pragma unroll
-      for (int h = 0; h < IH; ++h)
+      for (int u = 0; u < 8; ++u) {
+        const int j = sycl::min(jj + u * NSG, T - 1);
+        int r = 0;
+        for (int rr = 1; rr < R; ++rr)
+          r = SI[rr] <= j ? rr : r;
+        const int b = SI[MR + r] + (j - SI[r]);
+        ir[u] = r;
+        ib[u] = b;
+        const int page = P.page_table[(size_t)r * P.pt_w + b / CPAGE];
+        const size_t row = (size_t)page * CPAGE + (b % CPAGE);
+        kv[u] = *reinterpret_cast<const v8u16*>(P.comp_k + row * ID + lane * 8);
+      }
 #pragma unroll
-        for (int j = 0; j < 8; ++j)
-          qv[h][j] = S[S_BIG + r * 512 + h * ID + lane * 8 + j];
-      const int bpw = (len + NWG - 1) / NWG;
-      const int b0 = wg * bpw;
-      const int b1 = sycl::min(len, b0 + bpw);
-      const int32_t* pt = P.page_table + (size_t)r * P.pt_w;
-      for (int bb = b0 + sgid; bb < b1; bb += 8 * NSG) {
-        v8u16 kv[8];
+      for (int u = 0; u < 8; ++u) {
+        const int r = ir[u];
+        float tot = 0.f;
 #pragma unroll
-        for (int u = 0; u < 8; ++u) {
-          const int b = sycl::min(bb + u * NSG, b1 - 1);
-          const int page = pt[b / CPAGE];
-          const size_t row = (size_t)page * CPAGE + (b % CPAGE);
-          kv[u] = *reinterpret_cast<const v8u16*>(P.comp_k + row * ID + lane * 8);
+        for (int h = 0; h < IH; ++h) {
+          float dd = 0.f;
+#pragma unroll
+          for (int j = 0; j < 8; ++j)
+            dd += S[S_BIG + r * 512 + h * ID + lane * 8 + j] * bf2f(kv[u][j]);
+          dd = sycl::reduce_over_group(sg, dd, sycl::plus<float>());
+          tot += sycl::fmax(dd, 0.0f);
         }
-#pragma unroll
-        for (int u = 0; u < 8; ++u) {
-          const int b = bb + u * NSG;
-          float tot = 0.f;
-#pragma unroll
-          for (int h = 0; h < IH; ++h) {
-            float dd = 0.f;
-#pragma unroll
-            for (int j = 0; j < 8; ++j)
-              dd += qv[h][j] * bf2f(kv[u][j]);
-            dd = sycl::reduce_over_group(sg, dd, sycl::plus<float>());
-            tot += sycl::fmax(dd, 0.0f);
-          }
-          if (lane == 0 && b < b1) {
-            const float scv = tot * inv;
-            SC[b] = scv;
-            loc_atomic_i32(HR[r * 256 + (int)(okey(scv) >> 24)]).fetch_add(1);
-          }
+        if (lane == 0 && jj + u * NSG < T) {
+          const float scv = tot * inv;
+          SCb[(size_t)r * P.sc_stride + ib[u]] = scv;
+          loc_atomic_i32(HR[r * 256 + (int)(okey(scv) >> 24)]).fetch_add(1);
         }
       }
     }

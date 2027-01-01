@@ -64,9 +64,22 @@ ROPE_THETA = 10_000_000
 MAX_CONTEXT = 131072
 # decoder layers the runtime serves (one kernel, scratch and mailbox each)
 MAX_LAYERS = 100
-# the rows of a decode step the kernels serve: 1 (the one-row kernels) and 2 to 8 (the
+
+
+def _multi_rows() -> int:
+    """The most rows of a step both multi-row kernels serve: 16 with their 16-row builds, 8 with
+    SGL_MLKR16_ROWS=0 or a library without them."""
+    try:
+        if ops.is_available():
+            return min(ops.full_rows_sizes()["max_rows"], ops.linear_rows_sizes()["max_rows"])
+    except Exception:  # noqa: BLE001
+        pass
+    return 8
+
+
+# the rows of a decode step the kernels serve: 1 (the one-row kernels) and 2 to 8 or 16 (the
 # multi-row kernels, whose row count is a run-time value)
-WIDTHS = (1, 2, 3, 4, 5, 6, 7, 8)
+WIDTHS = tuple(range(1, _multi_rows() + 1))
 ISA = "xe2"
 
 

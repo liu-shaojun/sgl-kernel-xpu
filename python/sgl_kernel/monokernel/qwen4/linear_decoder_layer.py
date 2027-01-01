@@ -19,7 +19,9 @@ import torch
 
 from . import ops
 
-ELIGIBLE_ROWS = range(2, 9)  # a one-row step runs the one-row kernel
+from .spec import WIDTHS
+
+ELIGIBLE_ROWS = range(2, max(WIDTHS) + 1)  # a one-row step runs the one-row kernel
 WEIGHT_NAMES = [name[2:] for name in ops.LINEAR_INPUT_NAMES if name.startswith("w.")]
 
 
