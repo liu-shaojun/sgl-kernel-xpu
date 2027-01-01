@@ -76,7 +76,17 @@
 #endif
 #define FR_NEW (MLKR_EXP != 99)  // the two-unit / whole-line stage variants (99: all off, for bisection)
 
-namespace dlfdm {
+// FR_MAXR: rows per call of this build (8: MP 2 | 4 | 8 instantiations; 16: one MP 16 instantiation, rows 9..16);
+// FR_NS: its namespace (the host TU includes the source once per build)
+#ifndef FR_MAXR
+#define FR_MAXR 8
+#endif
+#ifndef FR_NS
+#define FR_NS dlfdm
+#endif
+static_assert(FR_MAXR == 8 || FR_MAXR == 16, "full rows: 8 or 16 rows per call");
+
+namespace FR_NS {
 
 constexpr int NWG = 32;  // LOGICAL work units: every partition, partial array and fixed-order sum is sized by it
 // PG = physical (resident) work-groups launched; WG w runs the logical units w, w + PG, ... (virtual WGs, B60 has
@@ -94,7 +104,8 @@ static inline uint32_t arrive_inc(sycl::nd_item<1>& it) {
 constexpr int WGS = 512;
 constexpr int SGS = 16;
 constexpr int NSG = WGS / SGS;
-constexpr int MR = 8;  // max rows per call
+constexpr int MR = FR_MAXR;  // max rows per call
+constexpr int TR = 8;         // row tile of the stages that run 16 rows as two 8-row tiles (F, G, K, L)
 
 constexpr int HC = 4;
 constexpr int HS = 2048;
@@ -154,11 +165,25 @@ constexpr int CTL_BAR = 16;
 constexpr int CTL_FAIL = 32;
 
 // ---------------- SLM layout (floats) ----------------
-constexpr int S_BIG = 0;      // 16384: per-row activations / normed streams (bf16 packed) / F scratch
-constexpr int S_NW = 16384;   // 2048 : normed own columns [row][4 x 64] (A->B, I->J); K/L row scratch
-constexpr int S_MID = 18432;  // 8192 : stage arrays; F candidate list
-constexpr int S_SM = 26624;   // 512  : scalars
-constexpr int SLM_F = 27136;
+constexpr int S_BIG = 0;                 // 16384: per-row activations / normed streams (bf16 packed) / F scratch
+constexpr int S_NW = 16384;              // 256 MR: normed own columns [row][4 x 64] (A->B, I->J); K/L row scratch
+constexpr int S_MID = S_NW + 256 * MR;   // 8192 : stage arrays; F candidate list
+constexpr int S_SM = S_MID + 8192;       // 64 MR: scalars
+constexpr int SLM_F = S_SM + 64 * MR;
+static_assert(MR == 16 || (S_MID == 18432 && S_SM == 26624 && SLM_F == 27136), "the 8-row SLM map");
+// scalar words (offsets from S_SM): per-(row, SG) partials SS (HC DOWN sums of squares, [MR][32]) and MX (quant maxima,
+// [MR][32]); per-row scales SC, shared-gate logit SG, top-k weights TW [MR][8], their sum WS, inject gates IG [MR][4];
+// RSTD (HC DOWN -> UP per-(row, stream) rstd, [MR][4]) aliases MX (no quant between a DOWN and its UP)
+constexpr int SM_SS = 0;
+constexpr int SM_SC = 64;
+constexpr int SM_SG = SM_SC + MR;
+constexpr int SM_TW = SM_SG + MR;
+constexpr int SM_WS = SM_TW + 8 * MR;
+constexpr int SM_IG = MR == 8 ? 160 : SM_WS + MR;
+constexpr int SM_MX = 32 * MR;
+constexpr int SM_RSTD = SM_MX;
+static_assert(SM_IG + 4 * MR <= SM_MX && SM_MX + 32 * MR <= 64 * MR, "scalar words fit");
+static_assert(MR == 16 || (SM_TW == 80 && SM_WS == 144 && SM_MX == 256), "the 8-row scalar words");
 // F-stage aliases (one-row kernel names)
 constexpr int SA = 0, SX = 8192, SB = 10240, SM = S_SM;
 constexpr int SCK = S_MID, SCO = S_MID + CAND_CAP;
@@ -175,8 +200,12 @@ static_assert(SCO + CAND_CAP <= S_SM, "candidate list fits");
 // F (DPAS) aliases: q A-operands [256][8] bf16, score parts [QS][NTOK+16][8] f32, P^T B-operands [33][16][8] u32
 constexpr int F_QA = 0, F_SP = 1024, F_PB = F_SP + 4608;
 static_assert(F_PB + 33 * 16 * 8 <= S_MID, "F DPAS scratch fits below S_MID");
-constexpr int SLM_I = 1024;
+constexpr int SLM_I = MR == 8 ? 1024 : 2048;
 constexpr int I_SEL = 0, I_HIST = 512, I_MISC = 768, I_TOK = 900;
+// K / L per row tile (16-row build: tile 1 in SI[1024 ..)): union slots RS [64][TR], union ids UL [64]
+constexpr int I_RS1 = 1024, I_UL1 = 1536;
+constexpr int I_SCAN = MR == 8 ? I_MISC + 100 : I_MISC + 32 + 8 * MR;  // the union's exclusive-scan scratch (32)
+static_assert(I_SCAN + 32 <= 1022 && SLM_F + SLM_I <= 32768, "SI words / 128 KB SLM");
 
 struct Ptrs {
   const uint8_t* w_qkv;
@@ -528,14 +557,14 @@ static inline void quant_rows_f(sycl::nd_item<1>& it, const uint16_t* src, int n
         mx = sycl::fmax(mx, sycl::fabs(v));
       }
       mx = sycl::reduce_over_group(sg, mx, sycl::maximum<float>());
-      if (lane == 0) S[S_SM + 256 + r * 32 + sgid] = mx;
+      if (lane == 0) S[S_SM + SM_MX + r * 32 + sgid] = mx;
     }
   }
   wg_bar(it);
   if (lid < R) {
-    float m = S[S_SM + 256 + lid * 32];
+    float m = S[S_SM + SM_MX + lid * 32];
     for (int q = 1; q < NSG; ++q)
-      m = sycl::fmax(m, S[S_SM + 256 + lid * 32 + q]);
+      m = sycl::fmax(m, S[S_SM + SM_MX + lid * 32 + q]);
     S[scd + lid] = sycl::fmax(m / 448.0f, 1e-10f);
   }
   wg_bar(it);
@@ -561,14 +590,14 @@ static inline void quant_rows_inplace(sycl::nd_item<1>& it, int n, int R, float*
       for (int i = lid; i < n; i += WGS)
         mx = sycl::fmax(mx, sycl::fabs(S[dst + r * n + i]));
       mx = sycl::reduce_over_group(sg, mx, sycl::maximum<float>());
-      if (lane == 0) S[S_SM + 256 + r * 32 + sgid] = mx;
+      if (lane == 0) S[S_SM + SM_MX + r * 32 + sgid] = mx;
     }
   }
   wg_bar(it);
   if (lid < R) {
-    float m = S[S_SM + 256 + lid * 32];
+    float m = S[S_SM + SM_MX + lid * 32];
     for (int q = 1; q < NSG; ++q)
-      m = sycl::fmax(m, S[S_SM + 256 + lid * 32 + q]);
+      m = sycl::fmax(m, S[S_SM + SM_MX + lid * 32 + q]);
     S[scd + lid] = sycl::fmax(m / 448.0f, 1e-10f);
   }
   wg_bar(it);
@@ -595,14 +624,14 @@ quant_rows_h(sycl::nd_item<1>& it, const uint16_t* src, int n, int R, float* S, 
       for (int i = lid; i < n; i += WGS)
         mx = sycl::fmax(mx, sycl::fabs(bf2f(src[r * n + i])));
       mx = sycl::reduce_over_group(sg, mx, sycl::maximum<float>());
-      if (lane == 0) S[S_SM + 256 + r * 32 + sgid] = mx;
+      if (lane == 0) S[S_SM + SM_MX + r * 32 + sgid] = mx;
     }
   }
   wg_bar(it);
   if (lid < R) {
-    float m = S[S_SM + 256 + lid * 32];
+    float m = S[S_SM + SM_MX + lid * 32];
     for (int q = 1; q < NSG; ++q)
-      m = sycl::fmax(m, S[S_SM + 256 + lid * 32 + q]);
+      m = sycl::fmax(m, S[S_SM + SM_MX + lid * 32 + q]);
     S[scd + lid] = sycl::fmax(m / 448.0f, 1e-10f);
   }
   wg_bar(it);

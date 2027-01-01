@@ -4,6 +4,7 @@
 // Host side: decoder_layer_full_decode() launches one layer instance (one kernel launch per call per
 // rank).
 // ============================================================================
+namespace FR_NS {
 template <int MP>
 class decoder_layer_full_decode_mr_k;
 
@@ -20,27 +21,27 @@ struct DlfdInstance {
 // the 1-row kernel's does: the host pass and the device pass of the compiler then lay out its captures
 // (the parameter block and the two local accessors) alike.
 template <int MP>
-void decoder_layer_full_decode_launch(sycl::queue& q, const dlfdm::Ptrs& P) {
+void decoder_layer_full_decode_launch(sycl::queue& q, const Ptrs& P) {
   q.submit([&](sycl::handler& h) {
-    sycl::local_accessor<float, 1> slmf(sycl::range<1>(dlfdm::SLM_F), h);
-    sycl::local_accessor<int, 1> slmi(sycl::range<1>(dlfdm::SLM_I), h);
+    sycl::local_accessor<float, 1> slmf(sycl::range<1>(SLM_F), h);
+    sycl::local_accessor<int, 1> slmi(sycl::range<1>(SLM_I), h);
     namespace syclex = sycl::ext::oneapi::experimental;
     syclex::properties kprops{
         syclex::sub_group_size<16>,
-        syclex::work_group_size<dlfdm::WGS>,
+        syclex::work_group_size<WGS>,
         sycl::ext::intel::experimental::grf_size<DLFD_GRF>};
     h.parallel_for<decoder_layer_full_decode_mr_k<MP>>(
-        sycl::nd_range<1>(dlfdm::PG * dlfdm::WGS, dlfdm::WGS), kprops, [=](sycl::nd_item<1> it) {
+        sycl::nd_range<1>(PG * WGS, WGS), kprops, [=](sycl::nd_item<1> it) {
           float* S = &slmf[0];
           int* SI = &slmi[0];
-          dlfdm::layer_kernel<MP>(it, P, S, SI);
+          layer_kernel<MP>(it, P, S, SI);
         });
   });
 }
 
 void decoder_layer_full_decode(
     sycl::queue& q, const DlfdInstance& I, void* const* in, void* out, void* state, int rank) {
-  dlfdm::Ptrs P;
+  Ptrs P;
   P.w_qkv = (const uint8_t*)in[0];
   P.s_qkv = (const float*)in[1];
   P.w_o = (const uint8_t*)in[2];
@@ -101,11 +102,16 @@ void decoder_layer_full_decode(
   P.pt_w = I.pt_w;
   P.sc_cap = I.sc_cap;
   P.sc_stride = I.sc_stride;
-  // one launch per call: the row count picks the instantiation (2 | 3-4 | 5-8 rows)
-  if (I.rows <= 2)
-    decoder_layer_full_decode_launch<2>(q, P);
-  else if (I.rows <= 4)
-    decoder_layer_full_decode_launch<4>(q, P);
-  else
-    decoder_layer_full_decode_launch<8>(q, P);
+  // one launch per call: the row count picks the instantiation (2 | 3-4 | 5-8 rows; the 16-row build: 9-16 rows)
+  if constexpr (MR == 16) {
+    decoder_layer_full_decode_launch<16>(q, P);
+  } else {
+    if (I.rows <= 2)
+      decoder_layer_full_decode_launch<2>(q, P);
+    else if (I.rows <= 4)
+      decoder_layer_full_decode_launch<4>(q, P);
+    else
+      decoder_layer_full_decode_launch<8>(q, P);
+  }
 }
+}  // namespace FR_NS

@@ -20,9 +20,12 @@
 #include <torch/all.h>
 #include <torch/library.h>
 
+#include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <string>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #include <sycl/ext/oneapi/experimental/prefetch.hpp>
 #include <sycl/sycl.hpp>
@@ -32,6 +35,7 @@
 // stay private to this library (the 1-row kernel's library defines names of its own).
 #pragma GCC visibility push(hidden)
 #include "full_rows/full_rows_kernel.hpp"
+#include "full_rows/full_rows_kernel16.hpp"
 #include "host_checks.h"
 #pragma GCC visibility pop
 
@@ -94,11 +98,29 @@ LayerState& layer_state(int64_t handle) {
   return h_layers[handle];
 }
 
+// Rows 1..8 run the 8-row build (namespace dlfdm), 9..16 the 16-row build (dlfdm16); SGL_MLKR16_ROWS=0 limits the
+// op to the 8-row build (the same switch as the linear rows op). Both builds share an instance: the scratch and the
+// mailbox are sized for the larger, the control block (launch epoch, barrier counter, fail word) is common.
+static_assert(dlfdm::CTL_LAUNCH == dlfdm16::CTL_LAUNCH && dlfdm::CTL_BAR == dlfdm16::CTL_BAR &&
+                  dlfdm::CTL_FAIL == dlfdm16::CTL_FAIL && dlfdm::PG == dlfdm16::PG && dlfdm::NWG == dlfdm16::NWG &&
+                  dlfdm::PROF_SLOTS == dlfdm16::PROF_SLOTS,
+              "full rows: the two builds share the control block");
+int rows_limit() {
+  static const int limit = [] {
+    const char* e = std::getenv("SGL_MLKR16_ROWS");
+    const bool on = e == nullptr || std::string(e) != "0";
+    return on ? dlfdm16::MR : dlfdm::MR;
+  }();
+  return limit;
+}
+size_t scratch_bytes_of(int cap) {
+  return std::max(dlfdm::scratch_bytes(cap), dlfdm16::scratch_bytes(cap));
+}
 int64_t mailbox_bytes() {
-  return (int64_t)2 * dlfdm::MR * dlfdm::HS * (int64_t)sizeof(uint32_t);
+  return (int64_t)2 * std::max(dlfdm::MR, dlfdm16::MR) * dlfdm::HS * (int64_t)sizeof(uint32_t);
 }
 int64_t max_rows() {
-  return (int64_t)dlfdm::MR;
+  return (int64_t)rows_limit();
 }
 int64_t num_inputs() {
   return (int64_t)N_IN;
@@ -116,7 +138,7 @@ int64_t init(int64_t max_pt_w, int64_t mb_own, int64_t mb_peer, int64_t rank, in
   qwen4_mono::require_resident((int)device_index, "full rows", dlfdm::PG);
   LayerState s;
   s.max_pt_w = (int)max_pt_w;
-  s.scratch_bytes = dlfdm::scratch_bytes((int)max_pt_w * dlfdm::CPAGE);
+  s.scratch_bytes = scratch_bytes_of((int)max_pt_w * dlfdm::CPAGE);
   // zero ONCE: the launch counter (epoch) and the barrier counter start at 0 and live on the device
   s.scratch = at::zeros(
       {(int64_t)s.scratch_bytes},
@@ -145,7 +167,7 @@ void run(const std::vector<at::Tensor>& inputs, at::Tensor& out, int64_t rank, i
   TORCH_CHECK(hid.dim() == 2, "full rows run: in.hidden_states must be [rows][", kHidden, "]");
   const int rows = (int)hid.size(0);
   TORCH_CHECK(
-      rows >= 1 && rows <= dlfdm::MR, "full rows run: rows ", rows, " outside the kernel's range [1, ", dlfdm::MR, "]");
+      rows >= 1 && rows <= rows_limit(), "full rows run: rows ", rows, " outside the kernel's range [1, ", rows_limit(), "]");
   TORCH_CHECK(
       hid.size(1) == kHidden && hid.scalar_type() == at::kBFloat16 && hid.is_contiguous(),
       "full rows run: in.hidden_states must be contiguous bf16 [rows][",
@@ -172,9 +194,9 @@ void run(const std::vector<at::Tensor>& inputs, at::Tensor& out, int64_t rank, i
       inputs[IN_SLOT].dim() == 2 && inputs[IN_SLOT].stride(1) == 1 && inputs[IN_SLOT].size(0) >= rows,
       "full rows run: the token slot table must have unit inner stride and a row per token");
   // the kernel indexes the slot table with 32-bit offsets (rows * stride stays within int32 for the
-  // runtime's width of MAX_CONTEXT + 1 and at most 8 rows)
+  // runtime's width of MAX_CONTEXT + 1 and at most 16 rows)
   TORCH_CHECK(
-      inputs[IN_SLOT].stride(0) * dlfdm::MR <= std::numeric_limits<int32_t>::max(),
+      inputs[IN_SLOT].stride(0) * dlfdm16::MR <= std::numeric_limits<int32_t>::max(),
       "full rows run: the token slot table stride is too large");
   const int slot_stride = (int)inputs[IN_SLOT].stride(0);
   const auto& pt = inputs[IN_PT];
@@ -215,18 +237,26 @@ void run(const std::vector<at::Tensor>& inputs, at::Tensor& out, int64_t rank, i
     }
     ptrs[i] = t.data_ptr();
   }
-  DlfdInstance inst;
-  inst.scratch = (uint8_t*)s.scratch.data_ptr();
-  inst.scratch_bytes = s.scratch_bytes;
-  inst.mb_own = s.mb_own;
-  inst.mb_peer = s.mb_peer;
-  inst.rows = rows;
-  inst.slot_stride = slot_stride;
-  inst.slot_width = (int)inputs[IN_SLOT].size(1);
-  inst.pt_w = pt_w;
-  inst.sc_cap = pt_w * dlfdm::CPAGE;
-  inst.sc_stride = (int)dlfdm::sc_alloc_floats(inst.sc_cap);
-  decoder_layer_full_decode(queue_of(dev), inst, ptrs, out.data_ptr(), res.data_ptr(), s.rank);
+  auto launch = [&](auto& inst, auto fn) {
+    inst.scratch = (uint8_t*)s.scratch.data_ptr();
+    inst.scratch_bytes = s.scratch_bytes;
+    inst.mb_own = s.mb_own;
+    inst.mb_peer = s.mb_peer;
+    inst.rows = rows;
+    inst.slot_stride = slot_stride;
+    inst.slot_width = (int)inputs[IN_SLOT].size(1);
+    inst.pt_w = pt_w;
+    inst.sc_cap = pt_w * dlfdm::CPAGE;
+    inst.sc_stride = (int)dlfdm::sc_alloc_floats(inst.sc_cap);
+    fn(queue_of(dev), inst, ptrs, out.data_ptr(), res.data_ptr(), s.rank);
+  };
+  if (rows <= dlfdm::MR) {
+    dlfdm::DlfdInstance inst;
+    launch(inst, dlfdm::decoder_layer_full_decode);
+  } else {
+    dlfdm16::DlfdInstance inst;
+    launch(inst, dlfdm16::decoder_layer_full_decode);
+  }
 }
 
 // (launches, barrier counter, sticky fail code) of an instance's scratch

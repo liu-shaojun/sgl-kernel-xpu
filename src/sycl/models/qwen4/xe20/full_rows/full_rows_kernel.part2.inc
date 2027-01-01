@@ -67,12 +67,13 @@ static inline float allreduce_rows(
     uint16_t mine,
     int R,
     uint32_t code,
-    int wg) {
+    int wg,
+    int r0 = 0) {  // r0: first row (row tiles)
   const int lid = it.get_local_linear_id();
   float res = 0.f;
   if (lid < 64 * R) {
     const int r = lid / 64, c = lid % 64;
-    const int idx = (reg * MR + r) * HS + wg * 64 + c;
+    const int idx = (reg * MR + r0 + r) * HS + wg * 64 + c;
 #ifdef SGL_MONO_HOST_MAILBOX
     sgl_kernel::stage::xe20::host_mbox::store32(&P.mb_peer[idx], ((uint32_t)mine << 16) | tag);
     auto mb_load = [&]() { return sgl_kernel::stage::xe20::host_mbox::load32(&P.mb_own[idx]); };
@@ -145,7 +146,8 @@ static inline void allreduce_rows_u2v(
     float (&res)[NV],
     int R,
     uint32_t code,
-    int pwg) {
+    int pwg,
+    int r0 = 0) {  // r0: first row (row tiles)
   const int lid = it.get_local_linear_id();
   int idx[NV];
 #pragma unroll
@@ -155,7 +157,7 @@ static inline void allreduce_rows_u2v(
     idx[v] = -1;
     if (e < 128 * R) {
       const int hu = e / (64 * R), q = e - hu * 64 * R, r = q / 64, c = q % 64;
-      idx[v] = (reg * MR + r) * HS + (pwg + PG * hu) * 64 + c;
+      idx[v] = (reg * MR + r0 + r) * HS + (pwg + PG * hu) * 64 + c;
 #ifdef SGL_MONO_HOST_MAILBOX
       sgl_kernel::stage::xe20::host_mbox::store32(&P.mb_peer[idx[v]], ((uint32_t)mine[v] << 16) | tag);
 #else
@@ -326,13 +328,13 @@ quant_rows_b(sycl::nd_item<1>& it, const uint16_t* src, int n, int R, float* S, 
     for (int i = lid; i < n; i += WGS)
       mx = sycl::fmax(mx, sycl::fabs(bf2f(src[r * n + i])));
     mx = sycl::reduce_over_group(sg, mx, sycl::maximum<float>());
-    if (lane == 0) S[S_SM + 256 + r * 32 + sgid] = mx;
+    if (lane == 0) S[S_SM + SM_MX + r * 32 + sgid] = mx;
   }
   wg_bar(it);
   if (lid < R) {
-    float m = S[S_SM + 256 + lid * 32];
+    float m = S[S_SM + SM_MX + lid * 32];
     for (int q = 1; q < NSG; ++q)
-      m = sycl::fmax(m, S[S_SM + 256 + lid * 32 + q]);
+      m = sycl::fmax(m, S[S_SM + SM_MX + lid * 32 + q]);
     S[scd + lid] = sycl::fmax(m / 448.0f, 1e-10f);
   }
   wg_bar(it);
@@ -366,6 +368,8 @@ typedef int dpas_i8 __attribute__((ext_vector_type(8)));
 typedef float dpas_f2 __attribute__((ext_vector_type(2)));
 typedef float dpas_f4 __attribute__((ext_vector_type(4)));
 typedef float dpas_f8 __attribute__((ext_vector_type(8)));
+typedef short dpas_s16 __attribute__((ext_vector_type(16)));
+typedef float dpas_f16 __attribute__((ext_vector_type(16)));
 #else
 // the host compiler pass (g++) parses the kernel too, without ext_vector_type: a stand-in with the
 // operations the kernel uses (the device pass never runs it)
@@ -391,9 +395,14 @@ typedef hvec<int, 8> dpas_i8;
 typedef hvec<float, 2> dpas_f2;
 typedef hvec<float, 4> dpas_f4;
 typedef hvec<float, 8> dpas_f8;
+typedef hvec<short, 16> dpas_s16;
+typedef hvec<float, 16> dpas_f16;
 #endif
-}  // namespace dlfdm
-#ifdef __SYCL_DEVICE_ONLY__
+}  // namespace FR_NS
+// the DPAS builtins (declared once per TU: the 16-row build includes the source a second time; its vector types are
+// the same types)
+#if defined(__SYCL_DEVICE_ONLY__) && !defined(FR_DPAS_DECLARED)
+#define FR_DPAS_DECLARED
 SYCL_EXTERNAL dlfdm::dpas_f8
 intel_sub_group_f16_f16_matrix_mad_k16(dlfdm::dpas_s8 a, dlfdm::dpas_i8 b, dlfdm::dpas_f8 acc);
 SYCL_EXTERNAL dlfdm::dpas_f4
@@ -406,27 +415,29 @@ SYCL_EXTERNAL dlfdm::dpas_f4
 intel_sub_group_bf16_bf16_matrix_mad_k16(dlfdm::dpas_s4 a, dlfdm::dpas_i8 b, dlfdm::dpas_f4 acc);
 SYCL_EXTERNAL dlfdm::dpas_f2
 intel_sub_group_bf16_bf16_matrix_mad_k16(dlfdm::dpas_s2 a, dlfdm::dpas_i8 b, dlfdm::dpas_f2 acc);
-#else
-inline dlfdm::dpas_f8 intel_sub_group_f16_f16_matrix_mad_k16(dlfdm::dpas_s8, dlfdm::dpas_i8, dlfdm::dpas_f8 c) {
+#endif
+namespace FR_NS {
+#ifndef __SYCL_DEVICE_ONLY__
+// host pass stand-ins (per namespace: the host vector types are the namespace's own)
+inline dpas_f8 intel_sub_group_f16_f16_matrix_mad_k16(dpas_s8, dpas_i8, dpas_f8 c) {
   return c;
 }
-inline dlfdm::dpas_f4 intel_sub_group_f16_f16_matrix_mad_k16(dlfdm::dpas_s4, dlfdm::dpas_i8, dlfdm::dpas_f4 c) {
+inline dpas_f4 intel_sub_group_f16_f16_matrix_mad_k16(dpas_s4, dpas_i8, dpas_f4 c) {
   return c;
 }
-inline dlfdm::dpas_f2 intel_sub_group_f16_f16_matrix_mad_k16(dlfdm::dpas_s2, dlfdm::dpas_i8, dlfdm::dpas_f2 c) {
+inline dpas_f2 intel_sub_group_f16_f16_matrix_mad_k16(dpas_s2, dpas_i8, dpas_f2 c) {
   return c;
 }
-inline dlfdm::dpas_f8 intel_sub_group_bf16_bf16_matrix_mad_k16(dlfdm::dpas_s8, dlfdm::dpas_i8, dlfdm::dpas_f8 c) {
+inline dpas_f8 intel_sub_group_bf16_bf16_matrix_mad_k16(dpas_s8, dpas_i8, dpas_f8 c) {
   return c;
 }
-inline dlfdm::dpas_f4 intel_sub_group_bf16_bf16_matrix_mad_k16(dlfdm::dpas_s4, dlfdm::dpas_i8, dlfdm::dpas_f4 c) {
+inline dpas_f4 intel_sub_group_bf16_bf16_matrix_mad_k16(dpas_s4, dpas_i8, dpas_f4 c) {
   return c;
 }
-inline dlfdm::dpas_f2 intel_sub_group_bf16_bf16_matrix_mad_k16(dlfdm::dpas_s2, dlfdm::dpas_i8, dlfdm::dpas_f2 c) {
+inline dpas_f2 intel_sub_group_bf16_bf16_matrix_mad_k16(dpas_s2, dpas_i8, dpas_f2 c) {
   return c;
 }
 #endif
-namespace dlfdm {
 template <int MP>
 struct DT;
 template <>
@@ -444,17 +455,63 @@ struct DT<8> {
   typedef dpas_s8 A;
   typedef dpas_f8 C;
 };
+// 16 rows: two 8-row DPAS per call on the same B operand (rows 0..7 | 8..15); per row the same operations as MP 8
+template <>
+struct DT<16> {
+  typedef dpas_s16 A;
+  typedef dpas_f16 C;
+};
 template <int MP>
 static inline typename DT<MP>::A lda(const uint16_t* p) {
   return *reinterpret_cast<const typename DT<MP>::A*>(p);
 }
 template <int MP>
 static inline typename DT<MP>::C mma_h(typename DT<MP>::A a, dpas_i8 b, typename DT<MP>::C c) {
-  return intel_sub_group_f16_f16_matrix_mad_k16(a, b, c);
+  if constexpr (MP == 16) {
+    dpas_s8 a0, a1;
+    dpas_f8 c0, c1;
+#pragma unroll
+    for (int m = 0; m < 8; ++m) {
+      a0[m] = a[m];
+      a1[m] = a[8 + m];
+      c0[m] = c[m];
+      c1[m] = c[8 + m];
+    }
+    c0 = intel_sub_group_f16_f16_matrix_mad_k16(a0, b, c0);
+    c1 = intel_sub_group_f16_f16_matrix_mad_k16(a1, b, c1);
+#pragma unroll
+    for (int m = 0; m < 8; ++m) {
+      c[m] = c0[m];
+      c[8 + m] = c1[m];
+    }
+    return c;
+  } else {
+    return intel_sub_group_f16_f16_matrix_mad_k16(a, b, c);
+  }
 }
 template <int MP>
 static inline typename DT<MP>::C mma_b(typename DT<MP>::A a, dpas_i8 b, typename DT<MP>::C c) {
-  return intel_sub_group_bf16_bf16_matrix_mad_k16(a, b, c);
+  if constexpr (MP == 16) {
+    dpas_s8 a0, a1;
+    dpas_f8 c0, c1;
+#pragma unroll
+    for (int m = 0; m < 8; ++m) {
+      a0[m] = a[m];
+      a1[m] = a[8 + m];
+      c0[m] = c[m];
+      c1[m] = c[8 + m];
+    }
+    c0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, b, c0);
+    c1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, b, c1);
+#pragma unroll
+    for (int m = 0; m < 8; ++m) {
+      c[m] = c0[m];
+      c[8 + m] = c1[m];
+    }
+    return c;
+  } else {
+    return intel_sub_group_bf16_bf16_matrix_mad_k16(a, b, c);
+  }
 }
 static inline int kperm(int k) {
   return (k & ~3) | ((k & 1) << 1) | ((k >> 1) & 1);
@@ -520,13 +577,13 @@ quant_rows_ak(sycl::nd_item<1>& it, const uint16_t* src, int n, int R, float* S,
     for (int i = lid; i < n; i += WGS)
       mx = sycl::fmax(mx, sycl::fabs(bf2f(src[r * n + i])));
     mx = sycl::reduce_over_group(sg, mx, sycl::maximum<float>());
-    if (lane == 0) S[S_SM + 256 + r * 32 + sgid] = mx;
+    if (lane == 0) S[S_SM + SM_MX + r * 32 + sgid] = mx;
   }
   wg_bar(it);
   if (lid < R) {
-    float m = S[S_SM + 256 + lid * 32];
+    float m = S[S_SM + SM_MX + lid * 32];
     for (int q = 1; q < NSG; ++q)
-      m = sycl::fmax(m, S[S_SM + 256 + lid * 32 + q]);
+      m = sycl::fmax(m, S[S_SM + SM_MX + lid * 32 + q]);
     S[scd + lid] = sycl::fmax(m / 448.0f, 1e-10f);
   }
   wg_bar(it);
@@ -632,14 +689,14 @@ quant2048_ak(sycl::nd_item<1>& it, const uint16_t* src, int R, float* S, uint16_
       for (int j = 0; j < 4; ++j)
         mx = sycl::fmax(mx, sycl::fabs(bf2f(xv[j][r])));
       mx = sycl::reduce_over_group(sg, mx, sycl::maximum<float>());
-      if (lane == 0) S[S_SM + 256 + r * 32 + sgid] = mx;
+      if (lane == 0) S[S_SM + SM_MX + r * 32 + sgid] = mx;
     }
   }
   wg_bar(it);
   if (lid < R) {
-    float m = S[S_SM + 256 + lid * 32];
+    float m = S[S_SM + SM_MX + lid * 32];
     for (int q = 1; q < NSG; ++q)
-      m = sycl::fmax(m, S[S_SM + 256 + lid * 32 + q]);
+      m = sycl::fmax(m, S[S_SM + SM_MX + lid * 32 + q]);
     S[scd + lid] = sycl::fmax(m / 448.0f, 1e-10f);
   }
   wg_bar(it);
@@ -662,13 +719,13 @@ quant2048_ak(sycl::nd_item<1>& it, const uint16_t* src, int R, float* S, uint16_
 
 // ---------------- HC stages, DPAS (A / I and B / J) ----------------
 // unit wg's own 4 x 64 normed columns of every row -> S[S_NW + r*256 + s*64 + c] (from the per-(row, stream)
-// rstd S[S_SM + 256 + r*4 + s] the DOWN stage left in SLM); the next reader is behind a WG barrier
+// rstd S[S_SM + SM_RSTD + r*4 + s] the DOWN stage left in SLM); the next reader is behind a WG barrier
 static inline void fill_snw(sycl::nd_item<1>& it, int wg, int R, const uint16_t* src, const uint16_t* wn, float* S) {
   const int lid = it.get_local_linear_id();
   for (int idx = lid; idx < R * 256; idx += WGS) {
     const int r = idx / 256, s = (idx % 256) / 64, c = idx % 64;
     const int k = s * HS + wg * 64 + c;
-    const float rs = S[S_SM + 256 + r * 4 + s];
+    const float rs = S[S_SM + SM_RSTD + r * 4 + s];
     S[S_NW + r * 256 + s * 64 + c] = bf2f(f2bf((bf2f(src[(size_t)r * HCN + k]) * rs) * (1.0f + bf2f(wn[k]))));
   }
 }
@@ -751,7 +808,7 @@ static inline void hc_down2_d(
         ss += x * x;
       }
       ss = sycl::reduce_over_group(sg, ss, sycl::plus<float>());
-      if (lane == 0) S[S_SM + r * 32 + sgid] = ss;
+      if (lane == 0) S[S_SM + SM_SS + r * 32 + sgid] = ss;
     }
   }
   wg_bar(it);
@@ -759,8 +816,8 @@ static inline void hc_down2_d(
     const int r = lid / 4, s = lid % 4;
     float t = 0.f;
     for (int j = 0; j < 8; ++j)
-      t += S[S_SM + r * 32 + s * 8 + j];
-    S[S_SM + 256 + r * 4 + s] = 1.0f / sycl::sqrt(t / (float)HS + EPS);
+      t += S[S_SM + SM_SS + r * 32 + s * 8 + j];
+    S[S_SM + SM_RSTD + r * 4 + s] = 1.0f / sycl::sqrt(t / (float)HS + EPS);
   }
   wg_bar(it);
   {  // normed slabs: WI (unit lid / 256, slab k lid % 256), every row
@@ -771,7 +828,7 @@ static inline void hc_down2_d(
     uint16_t v[MP];
 #pragma unroll
     for (int r = 0; r < MP; ++r)
-      v[r] = r < R ? f2bf((bf2f(src[(size_t)r * HCN + k]) * S[S_SM + 256 + r * 4 + strm]) * w1) : (uint16_t)0;
+      v[r] = r < R ? f2bf((bf2f(src[(size_t)r * HCN + k]) * S[S_SM + SM_RSTD + r * 4 + strm]) * w1) : (uint16_t)0;
     st_ak<MP>(AK2 + hu * 256 * MP, kk, v);
   }
   wg_bar(it);
@@ -866,7 +923,7 @@ static inline void hc_norm_down_d(
         ss += x * x;
       }
       ss = sycl::reduce_over_group(sg, ss, sycl::plus<float>());
-      if (lane == 0) S[S_SM + r * 32 + sgid] = ss;
+      if (lane == 0) S[S_SM + SM_SS + r * 32 + sgid] = ss;
     }
   }
   wg_bar(it);
@@ -874,8 +931,8 @@ static inline void hc_norm_down_d(
     const int r = lid / 4, s = lid % 4;
     float t = 0.f;
     for (int j = 0; j < 8; ++j)
-      t += S[S_SM + r * 32 + s * 8 + j];
-    S[S_SM + 256 + r * 4 + s] = 1.0f / sycl::sqrt(t / (float)HS + EPS);
+      t += S[S_SM + SM_SS + r * 32 + s * 8 + j];
+    S[S_SM + SM_RSTD + r * 4 + s] = 1.0f / sycl::sqrt(t / (float)HS + EPS);
   }
   wg_bar(it);
   {
@@ -888,7 +945,7 @@ static inline void hc_norm_down_d(
 #pragma unroll
     for (int r = 0; r < MP; ++r) {
       if (r < R) {
-        const float rs = S[S_SM + 256 + r * 4 + strm];
+        const float rs = S[S_SM + SM_RSTD + r * 4 + strm];
         const v8u16 x8 = *reinterpret_cast<const v8u16*>(src + (size_t)r * HCN + kg);
 #pragma unroll
         for (int j = 0; j < 8; ++j)
